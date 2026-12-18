@@ -1,42 +1,28 @@
-const { PrismaClient } = require("@prisma/client");
+const getModel = require("../utils/ads/services/getModel");
+const { parsePositiveInt } = require("../utils/validators");
 
-const prisma = new PrismaClient();
-
-const tableRegistry = require("../utils/ads/config/tableRegistry");
-
+// Lets the ad's owner, a super admin, or an admin holding UPDATE_AD through,
+// and hands the loaded ad to the controller (req.ad) to avoid a 2nd query.
 exports.authorizeOwnerOrSuperAdmin = async (req, res, next) => {
   try {
-    const { adId, table_id } = req.params;
+    const tableId = parsePositiveInt(req.params.table_id);
+    const adId = parsePositiveInt(req.params.adId);
+    const prismaModel = tableId ? getModel(tableId) : null;
 
-    // =========================
-    // TABLE
-    // =========================
-    const table = tableRegistry[Number(table_id)];
-
-    if (!table) {
+    if (!prismaModel) {
       return res.status(400).json({
         message: "Invalid table_id",
       });
     }
 
-    // =========================
-    // MODEL
-    // =========================
-    const prismaModel = prisma[table.model];
-
-    if (!prismaModel) {
+    if (!adId) {
       return res.status(400).json({
-        message: `Model ${table.model} not found`,
+        message: "Invalid adId",
       });
     }
 
-    // =========================
-    // FIND AD
-    // =========================
     const ad = await prismaModel.findUnique({
-      where: {
-        id: Number(adId),
-      },
+      where: { id: adId },
     });
 
     if (!ad) {
@@ -45,27 +31,26 @@ exports.authorizeOwnerOrSuperAdmin = async (req, res, next) => {
       });
     }
 
-    // =========================
-    // AUTH
-    // =========================
-    const isSuperAdmin = req.user?.is_super_admin;
+    const user = req.user;
+    const isSuperAdmin = user?.is_super_admin === true;
+    const canUpdateAnyAd =
+      user?.user_type === "ADMIN" && user.permissions?.includes("UPDATE_AD");
+    const isOwner =
+      ad.subuser_id === user.id ||
+      ad.user_id === user.id ||
+      ad.admin_id === user.id;
 
-    const isOwner = ad.subuser_id === req.user.id || ad.user_id === req.user.id; 
-
-    if (!isOwner && !isSuperAdmin) {
+    if (!isOwner && !isSuperAdmin && !canUpdateAnyAd) {
       return res.status(403).json({
         message: "Not allowed",
       });
     }
 
-    // =========================
-    // PASS AD
-    // =========================
     req.ad = ad;
 
     next();
   } catch (err) {
-    console.log(err);
+    console.error("authorizeOwnerOrSuperAdmin:", err.message);
 
     return res.status(500).json({
       message: "Server Error",

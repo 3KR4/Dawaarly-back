@@ -6,12 +6,15 @@ exports.authorize = (...allowedRoles) => {
 
     const { user_type, is_super_admin } = req.user;
 
-    // لو مسموح SUPER_ADMIN
-    if (allowedRoles.includes("SUPER_ADMIN") && is_super_admin) {
+    // Super admins pass every role check that allows SUPER_ADMIN, and every
+    // ADMIN check (a super admin is always an admin as well).
+    if (
+      is_super_admin &&
+      (allowedRoles.includes("SUPER_ADMIN") || allowedRoles.includes("ADMIN"))
+    ) {
       return next();
     }
 
-    // باقي الرولز
     if (!allowedRoles.includes(user_type)) {
       return res.status(403).json({ message: "Forbidden" });
     }

@@ -25,14 +25,20 @@ const {
 const { authenticate } = require("../middlewares/authMiddleware");
 const { authorize } = require("../middlewares/authorize.js");
 const { optionalAuth } = require("../middlewares/optionalAuthMiddleware");
+const {
+  passwordResetLimiter,
+  loginIpLimiter,
+  loginAccountLimiter,
+  accountLimiter,
+} = require("../middlewares/rateLimiters");
 
 // Auth
-router.post("/register", register);
-router.post("/login", login);
-router.post("/verify-email", verifyEmail);
-router.post("/resend-otp", resendOTP);
-router.post("/forgot-password", forgotPassword);
-router.post("/reset-password", resetPassword);
+router.post("/register", accountLimiter, register);
+router.post("/login", loginIpLimiter, loginAccountLimiter, login);
+router.post("/verify-email", accountLimiter, verifyEmail);
+router.post("/resend-otp", accountLimiter, resendOTP);
+router.post("/forgot-password", passwordResetLimiter, forgotPassword);
+router.post("/reset-password", passwordResetLimiter, resetPassword);
 router.post("/refresh-token", refreshToken);
 router.post("/logout", logout);
 

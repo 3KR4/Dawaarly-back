@@ -18,11 +18,13 @@ const {
 } = require("../middlewares/authorizeOwnerOrSuperAdmin.js");
 const { authorize } = require("../middlewares/authorize.js");
 const { optionalAuth } = require("../middlewares/optionalAuthMiddleware");
+const { createAdLimiter } = require("../middlewares/rateLimiters");
 
 // Ads CRUD
 router.post(
   "/create/:table_id",
   optionalAuth,
+  createAdLimiter,
   createAd,
 );
 router.patch(

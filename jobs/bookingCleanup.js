@@ -1,6 +1,5 @@
 const cron = require("node-cron");
-const { PrismaClient } = require("@prisma/client");
-const prisma = new PrismaClient();
+const prisma = require("../lib/prisma");
 
 cron.schedule("* * * * *", async () => {
   const isRunning = global.bookingCleanupRunning;

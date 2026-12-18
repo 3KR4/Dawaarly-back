@@ -1,4 +1,4 @@
-const prisma = require("../../prisma");
+const prisma = require("../../../lib/prisma");
 
 module.exports = async (items, userId) => {
   const idsByTable = {};

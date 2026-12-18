@@ -1,8 +1,8 @@
-const { PrismaClient } = require("@prisma/client");
 const tableRegistry = require("../utils/ads/config/tableRegistry");
 const getModel = require("../utils/ads/services/getModel");
 
-const prisma = new PrismaClient();
+const prisma = require("../lib/prisma");
+const { getCache, setCache } = require("../utils/redis");
 
 const clampLimit = (value) => {
   const limit = Number(value) || 4;
@@ -141,7 +141,7 @@ const searchBlogs = async (text, limit, isAdmin = false, withTags = true) => {
 
 exports.headerSearch = async (req, res) => {
   try {
-    const text = String(req.query.text || "").trim();
+    const text = String(req.query.text || "").trim().slice(0, 100);
     const limit = clampLimit(req.query.limit);
 
     if (text.length < 2) {
@@ -152,7 +152,19 @@ exports.headerSearch = async (req, res) => {
       });
     }
 
-    const isAdmin = req.user?.user_type === "ADMIN";
+    const isAdmin = Boolean(
+      req.user && (req.user.is_super_admin || req.user.user_type === "ADMIN"),
+    );
+
+    // Typing in the header fires a request per keystroke: cache public results.
+    const cacheKey = isAdmin
+      ? null
+      : `search:header:${limit}:${encodeURIComponent(text.toLowerCase())}`;
+
+    if (cacheKey) {
+      const cached = await getCache(cacheKey);
+      if (cached) return res.json(cached);
+    }
 
     const [adGroups, blogResult] = await Promise.all([
       searchAds(text, limit),
@@ -170,17 +182,22 @@ exports.headerSearch = async (req, res) => {
       })
       .slice(0, limit);
 
-    return res.json({
+    const response = {
       ads,
       blogs: blogResult.rows,
       totals: {
         ads: adGroups.reduce((sum, group) => sum + group.total, 0),
         blogs: blogResult.total,
       },
-    });
+    };
+
+    if (cacheKey) await setCache(cacheKey, response, 60);
+
+    return res.json(response);
   } catch (err) {
+    console.error("headerSearch:", err);
     return res.status(500).json({
-      message: err.message,
+      message: "Server error",
     });
   }
 };

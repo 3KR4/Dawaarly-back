@@ -1,13 +1,23 @@
-const { PrismaClient } = require("@prisma/client");
 
-const prisma = new PrismaClient();
+const prisma = require("../lib/prisma");
+const crypto = require("crypto");
+const { Prisma } = require("@prisma/client");
 const cloudinary = require("../utils/cloudinary");
 const buildAdsWhere = require("../utils/buildAdsWhere");
 const { pagination } = require("../utils/pagination");
-const { getCache, setCache, deleteCachePattern } = require("../utils/redis");
+const {
+  getCache,
+  setCache,
+  deleteCachePatterns,
+} = require("../utils/redis");
 const { validateAdDates } = require("../utils/validation");
 const tableRegistry = require("../utils/ads/config/tableRegistry");
 const { toEgp } = require("../utils/currency");
+const { attachRelations } = require("../utils/lookups");
+const {
+  parsePositiveInt,
+  isEmail,
+} = require("../utils/validators");
 const {
   sendPendingAdReviewEmail,
   sendAdStatusDecisionEmail,
@@ -16,41 +26,10 @@ const {
 const PENDING_AD_REVIEW_EMAIL =
   process.env.PENDING_AD_REVIEW_EMAIL || "mouhamedmahmoud820@gmail.com";
 
+// Owner relations (subuser / anonymous / admin / user) are NOT included here:
+// enrichAds() loads them in one batched query and overwrites these keys anyway,
+// so joining them was pure overhead.
 const adIncludeRelations = {
-  subuser: {
-    select: {
-      id: true,
-      full_name: true,
-      email: true,
-      phone: true,
-      tiktok_link: true,
-      facebook_link: true,
-      created_at: true,
-      active_ads_count: true,
-    },
-  },
-
-  anonymous: {
-    select: {
-      id: true,
-      full_name: true,
-      email: true,
-      phone: true,
-      ip_address: true,
-      created_at: true,
-      approved_by_admin_id: true,
-    },
-  },
-
-  admin: {
-    select: {
-      id: true,
-      full_name: true,
-      email: true,
-      phone: true,
-    },
-  },
-
   table: {
     select: {
       id: true,
@@ -72,37 +51,6 @@ const adIncludeListRelations = {
   governorate: true,
   area: true,
   compound: true,
-  anonymous: {
-    select: {
-      id: true,
-      full_name: true,
-      email: true,
-      phone: true,
-      ip_address: true,
-    },
-  },
-
-  subuser: {
-    select: {
-      id: true,
-      full_name: true,
-      email: true,
-      phone: true,
-      user_type: true,
-      created_at: true,
-      active_ads_count: true,
-    },
-  },
-
-  admin: {
-    select: {
-      id: true,
-      full_name: true,
-      email: true,
-      phone: true,
-      user_type: true,
-    },
-  },
 
   table: {
     select: {
@@ -114,6 +62,142 @@ const adIncludeListRelations = {
   category: true,
   subCategory: true,
 };
+
+// Scalar columns of every ad model (from the Prisma schema), used to build
+// light-weight selects that only exist on the right tables.
+const MODEL_SCALAR_FIELDS = new Map(
+  Prisma.dmmf.datamodel.models.map((model) => [
+    model.name,
+    new Set(
+      model.fields
+        .filter((field) => field.kind !== "object")
+        .map((field) => field.name),
+    ),
+  ]),
+);
+
+// Everything list sorting / filtering / meta needs, nothing more.
+const SORT_FIELDS = [
+  "id",
+  "table_id",
+  "title",
+  "price",
+  "currency",
+  "featured_priority",
+  "views_count",
+  "favorites_count",
+  "created_at",
+  "area_m2",
+];
+
+const getSortSelect = (tableId) => {
+  const fields = MODEL_SCALAR_FIELDS.get(tableRegistry[tableId]?.model);
+
+  return SORT_FIELDS.reduce((select, field) => {
+    if (!fields || fields.has(field)) select[field] = true;
+    return select;
+  }, {});
+};
+
+// findMany + reference relations from the in-memory lookup cache (see
+// utils/lookups.js): same rows as `include`, without ~7 extra queries.
+const findAdsWithRelations = async (prismaModel, args, include) =>
+  attachRelations(await prismaModel.findMany(args), include);
+
+// =========================
+// ROLES / PRIVACY
+// =========================
+const isAdminUser = (user) =>
+  Boolean(user && (user.is_super_admin || user.user_type === "ADMIN"));
+
+// Permission based powers only apply to admins (a demoted user could still
+// carry an old permission list).
+const hasAdminPermission = (user, permission) =>
+  Boolean(
+    user &&
+      (user.is_super_admin ||
+        (user.user_type === "ADMIN" && user.permissions?.includes(permission))),
+  );
+
+const isAdOwner = (ad, userId) =>
+  Boolean(
+    userId &&
+      [ad.admin_id, ad.subuser_id, ad.user_id].filter(Boolean).includes(userId),
+  );
+
+// Fields only admins may set on an ad.
+const PRIVILEGED_AD_FIELDS = ["featured_priority", "is_verified", "reject_reason"];
+
+const stripPrivilegedAdFields = (data) => {
+  PRIVILEGED_AD_FIELDS.forEach((field) => delete data[field]);
+  return data;
+};
+
+// Internal columns that must not reach the public.
+const PRIVATE_AD_FIELDS = [
+  "owner_no1",
+  "owner_no2",
+  "delivery_no1",
+  "delivery_no2",
+  "payment_no1",
+  "payment_no2",
+  "reject_reason",
+];
+
+const toPublicUser = (user, hidePhone) => {
+  if (!user) return null;
+
+  const { email, ...rest } = user;
+  if (hidePhone) delete rest.phone;
+  return rest;
+};
+
+const toPublicAnonymous = (anonymous) =>
+  anonymous ? { id: anonymous.id, full_name: anonymous.full_name } : null;
+
+// Prisma errors caused by bad input are the client's fault (400), not ours.
+const CLIENT_PRISMA_CODES = new Set([
+  "P2000", // value too long
+  "P2003", // foreign key (unknown category/city/...)
+  "P2006",
+  "P2007",
+  "P2009",
+  "P2011",
+  "P2012",
+  "P2019",
+  "P2020",
+]);
+
+const sendAdError = (res, err, label, extra = {}) => {
+  if (err instanceof Prisma.PrismaClientValidationError) {
+    return res.status(400).json({ ...extra, message: "Invalid data" });
+  }
+
+  if (err?.code === "P2025") {
+    return res.status(404).json({ ...extra, message: "Ad not found" });
+  }
+
+  if (err?.code && CLIENT_PRISMA_CODES.has(err.code)) {
+    return res.status(400).json({ ...extra, message: "Invalid data" });
+  }
+
+  if (err?.statusCode && err.statusCode < 500) {
+    return res.status(err.statusCode).json({ ...extra, message: err.message });
+  }
+
+  console.error(`${label}:`, err);
+  return res.status(500).json({ ...extra, message: "Server error" });
+};
+
+const invalidateAdCaches = () =>
+  deleteCachePatterns([
+    "ads:list:*",
+    "userAds:*",
+    "sections:*",
+    "search:*",
+    // location / category lists show ads counts
+    "data:*",
+  ]);
 
 const listDetailFields = [
   "furnished",
@@ -165,13 +249,15 @@ function formatListAd(ad) {
     subuser: ad.subuser || null,
     user: ad.user || null,
     anonymous: ad.anonymous || null,
+    admin_id: ad.admin_id || null,
+    subuser_id: ad.subuser_id || null,
     anonymous_id: ad.anonymous_id || null,
     user_id: ad.user_id || null,
     image: firstImage,
     details: pickListDetails(ad),
   };
 }
-function formatDetailAd(ad) {
+function formatDetailAd(ad, isPrivileged = true) {
   const amenities = {};
   const details = {};
   const relationIdFields = [
@@ -206,18 +292,30 @@ function formatDetailAd(ad) {
     delete cleaned[field];
   });
 
+  if (!isPrivileged) {
+    PRIVATE_AD_FIELDS.forEach((field) => {
+      delete cleaned[field];
+    });
+  }
+
   return {
     ...cleaned,
     amenities,
     details,
   };
 }
-async function enrichAds(ads, userId = null, mode = "list") {
+
+// Adds images, owner info and the viewer's favorite flag to ads.
+// All lookups run in parallel (one round trip) instead of per table in series.
+// `viewer` (req.user) decides how much owner contact data is exposed.
+async function enrichAds(ads, userId = null, mode = "list", viewer = null) {
   if (!ads) return null;
 
   if (!Array.isArray(ads)) {
     ads = [ads];
   }
+
+  if (!ads.length) return [];
 
   const groupedByTable = {};
 
@@ -229,81 +327,66 @@ async function enrichAds(ads, userId = null, mode = "list") {
     groupedByTable[ad.table_id].push(ad.id);
   }
 
-  let images = [];
-  let favorites = [];
-  const regularUserIds = [
-    ...new Set(ads.map((ad) => ad.user_id).filter(Boolean)),
+  const tableFilters = Object.entries(groupedByTable).map(([table_id, ids]) => ({
+    table_id: Number(table_id),
+    entity_id: { in: ids },
+  }));
+
+  const ownerUserIds = [
+    ...new Set(
+      ads
+        .flatMap((ad) => [ad.admin_id, ad.subuser_id, ad.user_id])
+        .filter(Boolean),
+    ),
   ];
-  let regularUsersById = {};
+  const anonymousIds = [
+    ...new Set(ads.map((ad) => ad.anonymous_id).filter(Boolean)),
+  ];
 
-  if (regularUserIds.length) {
-    const regularUsers = await prisma.Users.findMany({
-      where: { id: { in: regularUserIds } },
-      select: {
-        id: true,
-        full_name: true,
-        email: true,
-        phone: true,
-        user_type: true,
-        created_at: true,
-      },
-    });
-
-    regularUsersById = regularUsers.reduce((acc, user) => {
-      acc[user.id] = user;
-      return acc;
-    }, {});
-  }
-
-  // =========================
-  // LOAD DATA
-  // =========================
-  for (const table_id in groupedByTable) {
-    const ids = groupedByTable[table_id];
-
-    // =========================
-    // DETAIL => ALL IMAGES
-    // LIST => COVER ONLY
-    // =========================
-    const tableImages = await prisma.images.findMany({
-      where: {
-        table_id: Number(table_id),
-
-        entity_id: {
-          in: ids,
-        },
-
-        ...(mode === "list" && {
-          is_cover: true,
-        }),
-      },
-
+  const [images, favorites, users, anonymousOwners] = await Promise.all([
+    prisma.images.findMany({
+      where: { OR: tableFilters },
       orderBy: {
         order: "asc",
       },
-    });
-
-    images.push(...tableImages);
-
-    // =========================
-    // FAVORITES
-    // =========================
-    if (userId) {
-      const tableFavorites = await prisma.adFavorite.findMany({
-        where: {
-          user_id: userId,
-
-          table_id: Number(table_id),
-
-          entity_id: {
-            in: ids,
+    }),
+    userId
+      ? prisma.adFavorite.findMany({
+          where: { user_id: userId, OR: tableFilters },
+          select: { table_id: true, entity_id: true },
+        })
+      : [],
+    ownerUserIds.length
+      ? prisma.Users.findMany({
+          where: { id: { in: ownerUserIds } },
+          select: {
+            id: true,
+            full_name: true,
+            email: true,
+            phone: true,
+            user_type: true,
+            created_at: true,
           },
-        },
-      });
+        })
+      : [],
+    anonymousIds.length
+      ? prisma.Anonymous.findMany({
+          where: { id: { in: anonymousIds } },
+          select: {
+            id: true,
+            full_name: true,
+            email: true,
+            phone: true,
+            ip_address: true,
+          },
+        })
+      : [],
+  ]);
 
-      favorites.push(...tableFavorites);
-    }
-  }
+  const usersById = Object.fromEntries(users.map((user) => [user.id, user]));
+  const anonymousById = Object.fromEntries(
+    anonymousOwners.map((anonymous) => [anonymous.id, anonymous]),
+  );
 
   // =========================
   // IMAGE MAP
@@ -327,6 +410,8 @@ async function enrichAds(ads, userId = null, mode = "list") {
     favorites.map((f) => `${f.table_id}_${f.entity_id}`),
   );
 
+  const viewerIsAdmin = isAdminUser(viewer);
+
   // =========================
   // BUILD RESPONSE
   // =========================
@@ -337,17 +422,39 @@ async function enrichAds(ads, userId = null, mode = "list") {
 
     const isFav = favoriteSet.has(key);
 
+    // Admins and the ad's owner see full contact data; everybody else gets
+    // only what the public pages display (no emails / IPs / hidden phones).
+    const isPrivileged = viewerIsAdmin || isAdOwner(ad, viewer?.id);
+    const hidePhone = !isPrivileged && Boolean(ad.display_dawaarly_contact);
+    const pickUser = (id) => {
+      const user = usersById[id] || null;
+      return isPrivileged ? user : toPublicUser(user, hidePhone);
+    };
+    const anonymous = anonymousById[ad.anonymous_id] || null;
+
+    const owners = {
+      admin: isPrivileged
+        ? usersById[ad.admin_id] || null
+        : toPublicUser(usersById[ad.admin_id] || null, false),
+      subuser: pickUser(ad.subuser_id),
+      user: pickUser(ad.user_id),
+      anonymous: isPrivileged ? anonymous : toPublicAnonymous(anonymous),
+    };
+
     const formatted =
       mode === "detail"
-        ? formatDetailAd({
-            ...ad,
-            user: regularUsersById[ad.user_id] || ad.user || null,
-            images: adImages,
-          })
+        ? formatDetailAd(
+            {
+              ...ad,
+              ...owners,
+              images: adImages,
+            },
+            isPrivileged,
+          )
         : formatListAd({
             ...ad,
-            user: regularUsersById[ad.user_id] || ad.user || null,
-            image: adImages[0] || null,
+            ...owners,
+            image: adImages.find((image) => image.is_cover) || adImages[0] || null,
           });
 
     const { table_id, table, ...responseAd } = formatted;
@@ -366,13 +473,35 @@ async function enrichAds(ads, userId = null, mode = "list") {
       }),
 
       ...(mode === "list" && {
-        image: adImages[0] || null,
+        image: adImages.find((image) => image.is_cover) || adImages[0] || null,
+        images_count: adImages.length,
       }),
 
       isFavorite: isFav,
     };
   });
 }
+const isDetailedListRequest = (query = {}) => {
+  const detailMode = String(query.details_mode || query.detail_mode || "")
+    .trim()
+    .toLowerCase();
+  const includeDetails = String(query.include_details || query.full_details || "")
+    .trim()
+    .toLowerCase();
+
+  return (
+    detailMode === "single" ||
+    detailMode === "detail" ||
+    includeDetails === "true" ||
+    includeDetails === "1"
+  );
+};
+
+const getListEnrichMode = (query = {}) =>
+  isDetailedListRequest(query) ? "detail" : "list";
+
+const getListIncludeRelations = (query = {}) =>
+  isDetailedListRequest(query) ? adIncludeRelations : adIncludeListRelations;
 const validateCreateAd = require("../utils/ads/validators/validateCreateAd");
 const getModel = require("../utils/ads/services/getModel");
 const validateUpdateAd = require("../utils/ads/validators/validateUpdateAd");
@@ -380,13 +509,18 @@ const validateUpdateAd = require("../utils/ads/validators/validateUpdateAd");
 const getAdsOrderBy = (query) => {
   const sort = query.sort || query.sort_by;
   const order = query.order === "asc" ? "asc" : "desc";
+  const hasExplicitSort = Boolean(sort);
 
-  const orderBy = [{ featured_priority: "desc" }];
+  const orderBy = hasExplicitSort ? [] : [{ featured_priority: "desc" }];
 
   if (sort === "top_views" || sort === "views" || sort === "views_desc") {
     orderBy.push({ views_count: "desc" }, { created_at: "desc" });
   } else if (sort === "favorites" || sort === "favorites_desc") {
     orderBy.push({ favorites_count: "desc" }, { created_at: "desc" });
+  } else if (sort === "price_asc" || (sort === "price" && order === "asc")) {
+    orderBy.push({ price: "asc" }, { created_at: "desc" });
+  } else if (sort === "price_desc" || sort === "price") {
+    orderBy.push({ price: "desc" }, { created_at: "desc" });
   } else if (sort === "title_asc" || sort === "title") {
     orderBy.push({ title: "asc" }, { created_at: "desc" });
   } else if (sort === "title_desc") {
@@ -405,8 +539,11 @@ const compareAds = (query) => {
   const order = query.order === "asc" ? "asc" : "desc";
 
   return (a, b) => {
-    const priorityDiff = Number(b.featured_priority || 0) - Number(a.featured_priority || 0);
-    if (priorityDiff !== 0) return priorityDiff;
+    if (!sort) {
+      const priorityDiff =
+        Number(b.featured_priority || 0) - Number(a.featured_priority || 0);
+      if (priorityDiff !== 0) return priorityDiff;
+    }
 
     if (sort === "top_views" || sort === "views" || sort === "views_desc") {
       const viewsDiff = Number(b.views_count || 0) - Number(a.views_count || 0);
@@ -419,13 +556,13 @@ const compareAds = (query) => {
       if (favoritesDiff !== 0) return favoritesDiff;
     }
 
-    if (sort === "price_asc" || sort === "price") {
-      const priceDiff = toEgp(a.price, a.currency) - toEgp(b.price, b.currency);
-      if (priceDiff !== 0) return priceDiff;
-    }
-
-    if (sort === "price_desc") {
-      const priceDiff = toEgp(b.price, b.currency) - toEgp(a.price, a.currency);
+    if (sort === "price_asc" || sort === "price_desc" || sort === "price") {
+      const leftPrice = toEgp(a.price, a.currency);
+      const rightPrice = toEgp(b.price, b.currency);
+      const priceDiff =
+        sort === "price_asc" || (sort === "price" && order === "asc")
+          ? leftPrice - rightPrice
+          : rightPrice - leftPrice;
       if (priceDiff !== 0) return priceDiff;
     }
 
@@ -508,19 +645,10 @@ const compareSectionAds = (type, query) => {
   return compareAds(query);
 };
 
+// 2 round trips instead of 3: record the (unique) reach first, then bump
+// views and, when the reach is new, reach_count in a single UPDATE.
 const trackAdView = async ({ prismaModel, entityId, tableId, userId, ip }) => {
-  const updatedAd = await prismaModel.update({
-    where: { id: entityId },
-    data: {
-      views_count: { increment: 1 },
-    },
-    select: {
-      views_count: true,
-      reach_count: true,
-    },
-  });
-
-  let reach_count = updatedAd.reach_count;
+  let isNewReach = false;
 
   try {
     await prisma.AdReach.create({
@@ -531,27 +659,28 @@ const trackAdView = async ({ prismaModel, entityId, tableId, userId, ip }) => {
         ip_address: userId ? null : ip,
       },
     });
-
-    const reachedAd = await prismaModel.update({
-      where: { id: entityId },
-      data: {
-        reach_count: { increment: 1 },
-      },
-      select: {
-        reach_count: true,
-      },
-    });
-
-    reach_count = reachedAd.reach_count;
+    isNewReach = true;
   } catch (err) {
     if (err.code !== "P2002") {
       throw err;
     }
   }
 
+  const updatedAd = await prismaModel.update({
+    where: { id: entityId },
+    data: {
+      views_count: { increment: 1 },
+      ...(isNewReach && { reach_count: { increment: 1 } }),
+    },
+    select: {
+      views_count: true,
+      reach_count: true,
+    },
+  });
+
   return {
     views_count: updatedAd.views_count,
-    reach_count,
+    reach_count: updatedAd.reach_count,
   };
 };
 
@@ -661,17 +790,19 @@ const normalizeTagsForStorage = (tags) => {
   return JSON.stringify(tags);
 };
 
-const getRequestIp = (req) =>
-  req.headers["x-forwarded-for"]?.split(",")[0]?.trim() ||
-  req.ip ||
-  req.socket?.remoteAddress ||
-  null;
+// req.ip honours the "trust proxy" setting. The raw first X-Forwarded-For
+// entry used before can be forged by any client.
+const getRequestIp = (req) => req.ip || req.socket?.remoteAddress || null;
 
-const normalizeAnonymousContact = (anonymous = {}) => ({
-  full_name: String(anonymous.full_name || anonymous.name || "").trim(),
-  email: anonymous.email ? String(anonymous.email).trim() : null,
-  phone: anonymous.phone ? String(anonymous.phone).trim() : null,
-});
+const normalizeAnonymousContact = (anonymous) => {
+  const source = anonymous && typeof anonymous === "object" ? anonymous : {};
+
+  return {
+    full_name: String(source.full_name || source.name || "").trim().slice(0, 120),
+    email: source.email ? String(source.email).trim().slice(0, 254) : null,
+    phone: source.phone ? String(source.phone).trim().slice(0, 30) : null,
+  };
+};
 
 const normalizeComparableText = (value) =>
   String(value || "")
@@ -765,6 +896,18 @@ const createAnonymousOwner = async (anonymous, req) => {
     throw error;
   }
 
+  if (contact.email && !isEmail(contact.email)) {
+    const error = new Error("Anonymous email is invalid");
+    error.statusCode = 400;
+    throw error;
+  }
+
+  if (contact.phone && !/^\+?[\d\u0660-\u0669\u06F0-\u06F9\s()-]{6,30}$/.test(contact.phone)) {
+    const error = new Error("Anonymous phone is invalid");
+    error.statusCode = 400;
+    throw error;
+  }
+
   if (ipAddress) {
     const candidates = await prisma.Anonymous.findMany({
       where: { ip_address: ipAddress },
@@ -820,6 +963,17 @@ const getAdOwnerContact = async (ad) => {
   return null;
 };
 
+const parseAdDate = (value) => {
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? null : date;
+};
+
+const invalidDateError = () => {
+  const error = new Error("Invalid available_from / available_to date");
+  error.statusCode = 400;
+  return error;
+};
+
 exports.createAd = async (req, res) => {
   try {
     const data = { ...req.body };
@@ -847,7 +1001,7 @@ exports.createAd = async (req, res) => {
 
     if (!prismaModel) {
       return res.status(400).json({
-        message: `Model ${prismaModel} not found`,
+        message: "Invalid table_id",
       });
     }
 
@@ -866,6 +1020,11 @@ exports.createAd = async (req, res) => {
 
     if (user) {
       user.permissions = normalizePermissions(user.permissions);
+    }
+
+    // Only admins may feature / verify / set a reject reason.
+    if (!isAdminUser(user)) {
+      stripPrivilegedAdFields(data);
     }
 
     // =========================
@@ -940,17 +1099,24 @@ exports.createAd = async (req, res) => {
       status_changed_at,
     };
 
+    // admins may still set is_verified explicitly
+    if (isAdminUser(user) && data.is_verified !== undefined) {
+      createData.is_verified = normalizeBoolean(data.is_verified);
+    }
+
     createData.tags = normalizeTagsForStorage(createData.tags);
 
     // =========================
     // DATE CASTING
     // =========================
     if (data.available_from) {
-      createData.available_from = new Date(data.available_from);
+      createData.available_from = parseAdDate(data.available_from);
+      if (!createData.available_from) throw invalidDateError();
     }
 
     if (data.available_to) {
-      createData.available_to = new Date(data.available_to);
+      createData.available_to = parseAdDate(data.available_to);
+      if (!createData.available_to) throw invalidDateError();
     }
 
     // =========================
@@ -969,6 +1135,9 @@ exports.createAd = async (req, res) => {
       }).catch((error) => {
         console.error("Failed to send pending ad review email:", error.message);
       });
+    } else {
+      // an ACTIVE ad shows up in lists right away
+      invalidateAdCaches();
     }
 
     // =========================
@@ -984,38 +1153,36 @@ exports.createAd = async (req, res) => {
       },
     });
   } catch (err) {
-    console.log(err);
-
-    return res.status(err.statusCode || 500).json({
-      success: false,
-      message: err.message,
-    });
+    return sendAdError(res, err, "createAd", { success: false });
   }
 };
 exports.updateAd = async (req, res) => {
   try {
-    const adId = Number(req.params.adId);
-    const table_id = Number(req.params.table_id);
+    const adId = parsePositiveInt(req.params.adId);
+    const table_id = parsePositiveInt(req.params.table_id);
 
-    const prismaModel = getModel(table_id);
+    const prismaModel = table_id ? getModel(table_id) : null;
 
     if (!prismaModel) {
       return res.status(400).json({
-        message: `Model ${table.model} not found`,
+        message: "Invalid table_id",
       });
     }
 
     // =========================
-    // GET AD
+    // GET AD (already loaded by authorizeOwnerOrSuperAdmin)
     // =========================
-
-    const ad = await prismaModel.findUnique({
-      where: { id: adId },
-    });
+    const ad =
+      req.ad ||
+      (adId
+        ? await prismaModel.findUnique({
+            where: { id: adId },
+          })
+        : null);
 
     if (!ad) {
       return res.status(404).json({
-        message: `Ad ${adId} not found`,
+        message: `Ad ${req.params.adId} not found`,
       });
     }
 
@@ -1024,13 +1191,9 @@ exports.updateAd = async (req, res) => {
     // =========================
     const user = req.user;
 
-    const isAdmin =
-      user?.permissions?.includes("UPDATE_AD") || user?.is_super_admin;
+    const isAdmin = hasAdminPermission(user, "UPDATE_AD");
 
-    const isOwner =
-      ad.subuser_id === user.id ||
-      ad.user_id === user.id ||
-      ad.admin_id === user.id;
+    const isOwner = isAdOwner(ad, user.id);
 
     if (!isAdmin && !isOwner) {
       return res.status(403).json({
@@ -1054,17 +1217,22 @@ exports.updateAd = async (req, res) => {
       ...req.body,
     };
 
+    // "anonymous" is accepted by the validator but is not an ad column
+    delete dataToUpdate.anonymous;
+
     if (Object.prototype.hasOwnProperty.call(dataToUpdate, "tags")) {
       dataToUpdate.tags = normalizeTagsForStorage(dataToUpdate.tags);
     }
 
     // date casting
     if (req.body.available_from) {
-      dataToUpdate.available_from = new Date(req.body.available_from);
+      dataToUpdate.available_from = parseAdDate(req.body.available_from);
+      if (!dataToUpdate.available_from) throw invalidDateError();
     }
 
     if (req.body.available_to) {
-      dataToUpdate.available_to = new Date(req.body.available_to);
+      dataToUpdate.available_to = parseAdDate(req.body.available_to);
+      if (!dataToUpdate.available_to) throw invalidDateError();
     }
 
     if (isAdmin && req.body.is_verified !== undefined) {
@@ -1075,6 +1243,18 @@ exports.updateAd = async (req, res) => {
     if (!isAdmin) {
       dataToUpdate.status = "PENDING";
       dataToUpdate.was_previously_approved = true;
+
+      // owners cannot feature / verify their own ads
+      stripPrivilegedAdFields(dataToUpdate);
+
+      // regular users always go through Dawaarly's contact (same as create)
+      if (user.user_type === "USER" || ad.anonymous_id) {
+        if ("display_dawaarly_contact" in dataToUpdate)
+          dataToUpdate.display_dawaarly_contact = true;
+        if ("display_phone" in dataToUpdate) dataToUpdate.display_phone = false;
+        if ("display_whatsapp" in dataToUpdate)
+          dataToUpdate.display_whatsapp = false;
+      }
     }
 
     // prevent changing protected fields
@@ -1085,24 +1265,18 @@ exports.updateAd = async (req, res) => {
     delete dataToUpdate.admin_id;
     delete dataToUpdate.anonymous_id;
 
-    if (!isAdmin) {
-      delete dataToUpdate.is_verified;
-    }
-
     // =========================
     // UPDATE
     // =========================
     const updatedAd = await prismaModel.update({
-      where: { id: adId },
+      where: { id: ad.id },
       data: dataToUpdate,
     });
 
     // =========================
     // CACHE
     // =========================
-    await deleteCachePattern("ads:list:*");
-    await deleteCachePattern("userAds:*");
-    await deleteCachePattern("sections:*");
+    await invalidateAdCaches();
 
     // =========================
     // RESPONSE
@@ -1113,33 +1287,30 @@ exports.updateAd = async (req, res) => {
       data: updatedAd,
     });
   } catch (err) {
-    console.log(err);
-
-    return res.status(500).json({
-      success: false,
-      message: err.message,
-    });
+    return sendAdError(res, err, "updateAd", { success: false });
   }
 };
 exports.deleteAd = async (req, res) => {
   try {
-    const adId = Number(req.params.adId);
-    const table_id = Number(req.params.table_id);
+    const adId = parsePositiveInt(req.params.adId);
+    const table_id = parsePositiveInt(req.params.table_id);
 
-    const prismaModel = getModel(table_id);
+    const prismaModel = table_id ? getModel(table_id) : null;
 
     if (!prismaModel) {
       return res.status(400).json({
-        message: `Model ${table.model} not found`,
+        message: "Invalid table_id",
       });
     }
 
     // =========================
     // FIND AD
     // =========================
-    const ad = await prismaModel.findUnique({
-      where: { id: adId },
-    });
+    const ad = adId
+      ? await prismaModel.findUnique({
+          where: { id: adId },
+        })
+      : null;
 
     if (!ad) {
       return res.status(404).json({
@@ -1152,13 +1323,9 @@ exports.deleteAd = async (req, res) => {
     // =========================
     const user = req.user;
 
-    const isOwner =
-      ad.subuser_id === user.id ||
-      ad.user_id === user.id ||
-      ad.admin_id === user.id;
+    const isOwner = isAdOwner(ad, user.id);
 
-    const canDelete =
-      user?.is_super_admin || user?.permissions?.includes("DELETE_AD");
+    const canDelete = hasAdminPermission(user, "DELETE_AD");
 
     if (!isOwner && !canDelete) {
       return res.status(403).json({
@@ -1188,12 +1355,19 @@ exports.deleteAd = async (req, res) => {
       where: { id: adId },
     });
 
+    // the files are gone from Cloudinary: drop their rows too
+    await prisma.Images.deleteMany({
+      where: {
+        entity_type: "AD",
+        table_id,
+        entity_id: adId,
+      },
+    });
+
     // =========================
     // CACHE
     // =========================
-    await deleteCachePattern("ads:list:*");
-    await deleteCachePattern("userAds:*");
-    await deleteCachePattern("sections:*");
+    await invalidateAdCaches();
 
     // =========================
     // RESPONSE
@@ -1203,35 +1377,32 @@ exports.deleteAd = async (req, res) => {
       message: "Ad deleted successfully",
     });
   } catch (err) {
-    console.log(err);
-
-    return res.status(500).json({
-      success: false,
-      message: err.message,
-    });
+    return sendAdError(res, err, "deleteAd", { success: false });
   }
 };
 exports.changeAdStatus = async (req, res) => {
   try {
-    const table_id = Number(req.params.table_id);
-    const adId = Number(req.params.adId);
+    const table_id = parsePositiveInt(req.params.table_id);
+    const adId = parsePositiveInt(req.params.adId);
 
     const { status, reason } = req.body;
 
-    const prismaModel = getModel(table_id);
+    const prismaModel = table_id ? getModel(table_id) : null;
 
     if (!prismaModel) {
       return res.status(400).json({
-        message: `Model ${table.model} not found`,
+        message: "Invalid table_id",
       });
     }
 
     // =========================
     // GET AD
     // =========================
-    const ad = await prismaModel.findUnique({
-      where: { id: adId },
-    });
+    const ad = adId
+      ? await prismaModel.findUnique({
+          where: { id: adId },
+        })
+      : null;
 
     if (!ad) {
       return res.status(404).json({ message: "Ad not found" });
@@ -1240,14 +1411,9 @@ exports.changeAdStatus = async (req, res) => {
     // =========================
     // AUTH
     // =========================
-    const isAdmin =
-      req.user?.is_super_admin ||
-      req.user?.permissions?.includes("CHANGE_ADS_STATUS");
+    const isAdmin = hasAdminPermission(req.user, "CHANGE_ADS_STATUS");
 
-    const isOwner =
-      ad.subuser_id === req.user.id ||
-      ad.user_id === req.user.id ||
-      ad.admin_id === req.user.id;
+    const isOwner = isAdOwner(ad, req.user.id);
 
     // =========================
     // VALID STATUS
@@ -1285,13 +1451,13 @@ exports.changeAdStatus = async (req, res) => {
         });
       }
 
-      if (!reason) {
+      if (!reason || typeof reason !== "string" || !reason.trim()) {
         return res.status(400).json({
           message: "Reason required for rejection",
         });
       }
 
-      reject_reason = reason;
+      reject_reason = reason.trim().slice(0, 2000);
     }
 
     // =========================
@@ -1338,9 +1504,7 @@ exports.changeAdStatus = async (req, res) => {
       }
     }
 
-    await deleteCachePattern("ads:list:*");
-    await deleteCachePattern("userAds:*");
-    await deleteCachePattern("sections:*");
+    await invalidateAdCaches();
 
     return res.json({
       success: true,
@@ -1348,36 +1512,34 @@ exports.changeAdStatus = async (req, res) => {
       data: updatedAd,
     });
   } catch (err) {
+    console.error("changeAdStatus:", err);
+
     return res.status(500).json({
       message: "Server Error",
-      error: err.message,
     });
   }
 };
 exports.assignAdmin = async (req, res) => {
   try {
-    const table_id = Number(req.params.table_id);
-    const adId = Number(req.params.adId);
+    const table_id = parsePositiveInt(req.params.table_id);
+    const adId = parsePositiveInt(req.params.adId);
 
     const user = req.user;
 
     // =========================
     // AUTH
     // =========================
-    if (
-      !user?.is_super_admin &&
-      !user?.permissions?.includes("ASSIGN_RESPONSIBILITY")
-    ) {
+    if (!hasAdminPermission(user, "ASSIGN_RESPONSIBILITY")) {
       return res.status(403).json({
         message: "Access denied: You need ASSIGN_RESPONSIBILITY permission",
       });
     }
 
-    const prismaModel = getModel(table_id);
+    const prismaModel = table_id ? getModel(table_id) : null;
 
     if (!prismaModel) {
       return res.status(400).json({
-        message: `Model ${table.model} not found`,
+        message: "Invalid table_id",
       });
     }
 
@@ -1390,15 +1552,18 @@ exports.assignAdmin = async (req, res) => {
     // =========================
     // VALIDATE ADMIN
     // =========================
+    const adminId = admin_id === null ? null : parsePositiveInt(admin_id);
+
     if (admin_id !== null) {
-      if (isNaN(admin_id)) {
+      if (!adminId) {
         return res.status(400).json({
           message: "admin_id must be number or null",
         });
       }
 
       const adminUser = await prisma.Users.findUnique({
-        where: { id: admin_id },
+        where: { id: adminId },
+        select: { id: true, user_type: true },
       });
 
       if (!adminUser || adminUser.user_type !== "ADMIN") {
@@ -1409,9 +1574,12 @@ exports.assignAdmin = async (req, res) => {
     // =========================
     // GET AD
     // =========================
-    const ad = await prismaModel.findUnique({
-      where: { id: adId },
-    });
+    const ad = adId
+      ? await prismaModel.findUnique({
+          where: { id: adId },
+          select: { id: true },
+        })
+      : null;
 
     if (!ad) {
       return res.status(404).json({ message: "Ad not found" });
@@ -1423,36 +1591,63 @@ exports.assignAdmin = async (req, res) => {
     await prismaModel.update({
       where: { id: adId },
       data: {
-        admin_id,
+        admin_id: adminId,
       },
     });
 
-    await deleteCachePattern("ads:list:*");
-    await deleteCachePattern("userAds:*");
-    await deleteCachePattern("sections:*");
+    await invalidateAdCaches();
 
     return res.json({
       success: true,
       message:
-        admin_id === null
+        adminId === null
           ? "Admin removed successfully"
           : "Admin assigned successfully",
     });
   } catch (err) {
-    console.log(err);
+    console.error("assignAdmin:", err);
 
     return res.status(500).json({
       message: "Server Error",
-      error: err.message,
     });
   }
 };
+
+const cacheHash = (value) =>
+  crypto.createHash("md5").update(JSON.stringify(value)).digest("hex");
+
+// Loads full rows (with relations) for an already sorted page of light rows,
+// keeping the page order.
+const loadFullRows = async (pageRows, include) => {
+  const idsByTable = pageRows.reduce((groups, row) => {
+    (groups[row.table_id] ||= []).push(row.id);
+    return groups;
+  }, {});
+
+  const fullRows = await Promise.all(
+    Object.entries(idsByTable).map(([tableId, ids]) => {
+      const prismaModel = getModel(tableId);
+      return prismaModel
+        ? findAdsWithRelations(prismaModel, { where: { id: { in: ids } } }, include)
+        : [];
+    }),
+  );
+
+  const byKey = new Map(
+    fullRows.flat().map((row) => [`${row.table_id}_${row.id}`, row]),
+  );
+
+  return pageRows
+    .map((row) => byKey.get(`${row.table_id}_${row.id}`))
+    .filter(Boolean);
+};
+
 exports.getAllAds = async (req, res) => {
   try {
     const userId = req.user?.id || null;
 
     const { page, limit, skip } = pagination(req.query);
-    const isAdmin = req.user?.is_super_admin || req.user?.user_type === "ADMIN";
+    const isAdmin = isAdminUser(req.user);
     const isDashboardRequest = req.query.scope === "dashboard";
     const canViewAllStatuses = isAdmin && isDashboardRequest;
     const table_id = req.query.table_id ? Number(req.query.table_id) : null;
@@ -1474,18 +1669,17 @@ exports.getAllAds = async (req, res) => {
       skipAreaRange: true,
     });
     const orderBy = getAdsOrderBy(req.query);
+    const enrichMode = getListEnrichMode(req.query);
+    const listIncludeRelations = getListIncludeRelations(req.query);
 
-    const crypto = require("crypto");
+    const hash = cacheHash({ query: req.query, where, orderBy });
 
-    const hash = crypto
-      .createHash("md5")
-      .update(JSON.stringify({ query: req.query, where, orderBy }))
-      .digest("hex");
-
-    const cacheKey = `ads:list:${userId || "guest"}:${page}:${limit}:${hash}`;
+    const cacheKey = `ads:list:v5:${userId || "guest"}:${page}:${limit}:${hash}`;
 
     const cached = await getCache(cacheKey);
     if (cached) return res.json(cached);
+
+    let tables;
 
     if (table_id) {
       const prismaModel = getModel(table_id);
@@ -1497,67 +1691,27 @@ exports.getAllAds = async (req, res) => {
         });
       }
 
-      const [records, areaMetaRecords] = await Promise.all([
-        prismaModel.findMany({
-          where,
-          orderBy,
-          include: adIncludeListRelations,
-        }),
-        prismaModel.findMany({
-          where: areaMetaWhere,
-          orderBy,
-          include: adIncludeListRelations,
-        }),
-      ]);
-
-      const matchingAds = records.filter((ad) =>
-        isWithinNormalizedPriceRange(ad, req.query),
-      );
-      const areaMetaAds = areaMetaRecords.filter((ad) =>
-        isWithinNormalizedPriceRange(ad, req.query),
-      );
-      const total = matchingAds.length;
-      const ads = matchingAds.sort(compareAds(req.query)).slice(skip, skip + limit);
-      const data = await enrichAds(ads, userId, "list");
-
-      const response = {
-        success: true,
-        data,
-        meta: buildAdsMeta({
-          priceAds: records,
-          areaAds: areaMetaAds,
-        }),
-        pagination: {
-          total,
-          page,
-          limit,
-          totalPages: Math.ceil(total / limit),
-        },
-      };
-
-      await setCache(cacheKey, response, 60);
-
-      return res.json(response);
+      tables = [{ table_id, prismaModel }];
+    } else {
+      tables = getAvailableAdTables();
     }
 
-    const tables = getAvailableAdTables();
+    // Phase 1: only the columns needed to filter / sort / build meta, for
+    // every matching ad (the old code pulled full rows + 9 joins, twice).
+    const needsAreaMeta =
+      JSON.stringify(where) !== JSON.stringify(areaMetaWhere);
+
     const tableResults = await Promise.all(
-      tables.map(async ({ prismaModel }) => {
-        const [records, areaMetaRecords, count] = await Promise.all([
-          prismaModel.findMany({
-            where,
-            orderBy,
-            include: adIncludeListRelations,
-          }),
-          prismaModel.findMany({
-            where: areaMetaWhere,
-            orderBy,
-            include: adIncludeListRelations,
-          }),
-          prismaModel.count({ where }),
+      tables.map(async ({ table_id: tableId, prismaModel }) => {
+        const select = getSortSelect(tableId);
+        const [records, areaMetaRecords] = await Promise.all([
+          prismaModel.findMany({ where, orderBy, select }),
+          needsAreaMeta
+            ? prismaModel.findMany({ where: areaMetaWhere, orderBy, select })
+            : null,
         ]);
 
-        return { records, areaMetaRecords, count };
+        return { records, areaMetaRecords: areaMetaRecords || records };
       }),
     );
 
@@ -1565,17 +1719,20 @@ exports.getAllAds = async (req, res) => {
     const allAreaMetaRecords = tableResults.flatMap(
       (result) => result.areaMetaRecords,
     );
-    const matchingAds = allRecords
-      .filter((ad) => isWithinNormalizedPriceRange(ad, req.query));
+    const matchingAds = allRecords.filter((ad) =>
+      isWithinNormalizedPriceRange(ad, req.query),
+    );
     const areaMetaAds = allAreaMetaRecords.filter((ad) =>
       isWithinNormalizedPriceRange(ad, req.query),
     );
     const total = matchingAds.length;
-    const ads = matchingAds
+    const pageRows = matchingAds
       .sort(compareAds(req.query))
       .slice(skip, skip + limit);
 
-    const data = await enrichAds(ads, userId, "list");
+    // Phase 2: full rows + relations for this page only.
+    const ads = await loadFullRows(pageRows, listIncludeRelations);
+    const data = await enrichAds(ads, userId, enrichMode, req.user);
 
     const response = {
       success: true,
@@ -1596,14 +1753,14 @@ exports.getAllAds = async (req, res) => {
 
     return res.json(response);
   } catch (err) {
-    return res.status(500).json({ success: false, message: err.message });
+    return sendAdError(res, err, "getAllAds", { success: false });
   }
 };
 exports.getAd = async (req, res) => {
   try {
-    const table_id = Number(req.params.table_id);
-    const adId = Number(req.params.adId);
-    const prismaModel = getModel(table_id);
+    const table_id = parsePositiveInt(req.params.table_id);
+    const adId = parsePositiveInt(req.params.adId);
+    const prismaModel = table_id ? getModel(table_id) : null;
 
     if (!prismaModel) {
       return res.status(400).json({
@@ -1612,10 +1769,13 @@ exports.getAd = async (req, res) => {
       });
     }
 
-    const ad = await prismaModel.findUnique({
-      where: { id: adId },
-      include: adIncludeRelations,
-    });
+    const ad = adId
+      ? await prismaModel.findUnique({
+          where: { id: adId },
+        })
+      : null;
+
+    if (ad) await attachRelations(ad, adIncludeRelations);
 
     if (!ad) {
       return res.status(404).json({
@@ -1625,11 +1785,9 @@ exports.getAd = async (req, res) => {
     }
 
     const userId = req.user?.id || null;
-    const isAdmin = req.user?.is_super_admin || req.user?.user_type === "ADMIN";
+    const isAdmin = isAdminUser(req.user);
     const isDashboardRequest = req.query.scope === "dashboard";
-    const isOwner =
-      userId &&
-      [ad.user_id, ad.subuser_id, ad.admin_id].filter(Boolean).includes(userId);
+    const isOwner = isAdOwner(ad, userId);
     const canViewInactiveAd = isOwner || (isAdmin && isDashboardRequest);
 
     if (ad.status !== "ACTIVE" && !canViewInactiveAd) {
@@ -1639,32 +1797,34 @@ exports.getAd = async (req, res) => {
       });
     }
 
-    const stats = await trackAdView({
-      prismaModel,
-      entityId: adId,
-      tableId: table_id,
-      userId,
-      ip: req.ip,
-    });
+    // View tracking and enrichment are independent: run them together.
+    const [stats, enriched] = await Promise.all([
+      trackAdView({
+        prismaModel,
+        entityId: adId,
+        tableId: table_id,
+        userId,
+        ip: getRequestIp(req),
+      }),
+      enrichAds(ad, userId, "detail", req.user),
+    ]);
 
-    const enriched = await enrichAds({ ...ad, ...stats }, userId, "detail");
+    const result = enriched[0];
+    result.views_count = stats.views_count;
+    result.reach_count = stats.reach_count;
 
-    return res.json(enriched[0]);
+    return res.json(result);
   } catch (err) {
-    return res.status(500).json({
-      success: false,
-      message: err.message,
-    });
+    return sendAdError(res, err, "getAd", { success: false });
   }
 };
 exports.getUserAds = async (req, res) => {
   try {
-    const userId = Number(req.params.userId);
+    const userId = parsePositiveInt(req.params.userId);
     const { page, limit, skip } = pagination(req.query);
     const viewerId = req.user?.id || null;
-    const isAdmin = req.user?.is_super_admin || req.user?.user_type === "ADMIN";
-    const isDashboardRequest = req.query.scope === "dashboard";
-    const canViewAllStatuses = viewerId === userId || (isAdmin && isDashboardRequest);
+    const isAdmin = isAdminUser(req.user);
+    const canViewAllStatuses = Boolean(userId && viewerId === userId) || isAdmin;
     const table_id = req.query.table_id ? Number(req.query.table_id) : null;
 
     if (!userId) {
@@ -1700,21 +1860,14 @@ exports.getUserAds = async (req, res) => {
 
     const orderBy = getAdsOrderBy(req.query);
 
-    const crypto = require("crypto");
+    const hash = cacheHash({
+      query: req.query,
+      where,
+      orderBy,
+      canViewAllStatuses,
+    });
 
-    const hash = crypto
-      .createHash("md5")
-      .update(
-        JSON.stringify({
-          query: req.query,
-          where,
-          orderBy,
-          canViewAllStatuses,
-        }),
-      )
-      .digest("hex");
-
-    const cacheKey = `userAds:${userId}:${viewerId || "guest"}:${page}:${limit}:${hash}`;
+    const cacheKey = `userAds:${userId}:${viewerId || "guest"}:v2:${page}:${limit}:${hash}`;
 
     const cached = await getCache(cacheKey);
 
@@ -1733,17 +1886,20 @@ exports.getUserAds = async (req, res) => {
       }
 
       const [ads, total] = await Promise.all([
-        prismaModel.findMany({
-          where,
-          skip,
-          take: limit,
-          orderBy,
-          include: adIncludeListRelations,
-        }),
+        findAdsWithRelations(
+          prismaModel,
+          {
+            where,
+            skip,
+            take: limit,
+            orderBy,
+          },
+          adIncludeListRelations,
+        ),
         prismaModel.count({ where }),
       ]);
 
-      const data = await enrichAds(ads, viewerId, "list");
+      const data = await enrichAds(ads, viewerId, "list", req.user);
 
       const response = {
         success: true,
@@ -1767,12 +1923,15 @@ exports.getUserAds = async (req, res) => {
     const tableResults = await Promise.all(
       tables.map(async ({ prismaModel }) => {
         const [records, count] = await Promise.all([
-          prismaModel.findMany({
-            where,
-            take: takePerTable,
-            orderBy,
-            include: adIncludeListRelations,
-          }),
+          findAdsWithRelations(
+            prismaModel,
+            {
+              where,
+              take: takePerTable,
+              orderBy,
+            },
+            adIncludeListRelations,
+          ),
           prismaModel.count({ where }),
         ]);
 
@@ -1786,7 +1945,7 @@ exports.getUserAds = async (req, res) => {
       .sort(compareAds(req.query))
       .slice(skip, skip + limit);
 
-    const data = await enrichAds(ads, viewerId, "list");
+    const data = await enrichAds(ads, viewerId, "list", req.user);
 
     const response = {
       success: true,
@@ -1803,9 +1962,43 @@ exports.getUserAds = async (req, res) => {
 
     return res.json(response);
   } catch (err) {
-    return res.status(500).json({ success: false, message: err.message });
+    return sendAdError(res, err, "getUserAds", { success: false });
   }
 };
+
+const FAVORITE_SECTION_TYPES = ["favorites", "favourites", "favoriets"];
+
+// Loads the ACTIVE (or any, when activeOnly=false) ads behind favorite rows,
+// all tables in parallel.
+const loadFavoriteAds = async (favorites, activeOnly) => {
+  const grouped = favorites.reduce((acc, fav) => {
+    (acc[fav.table_id] ||= []).push(fav.entity_id);
+    return acc;
+  }, {});
+
+  const results = await Promise.all(
+    Object.entries(grouped).map(([favTableId, ids]) => {
+      const prismaModel = getModel(favTableId);
+      if (!prismaModel) return [];
+
+      return findAdsWithRelations(
+        prismaModel,
+        {
+          where: {
+            ...(activeOnly && { status: "ACTIVE" }),
+            id: {
+              in: ids,
+            },
+          },
+        },
+        adIncludeListRelations,
+      );
+    }),
+  );
+
+  return results.flat();
+};
+
 exports.getSectionsAds = async (req, res) => {
   try {
     const { type, value } = req.query;
@@ -1848,17 +2041,14 @@ exports.getSectionsAds = async (req, res) => {
       });
     }
 
-    if (
-      ["favorites", "favourites", "favoriets"].includes(normalizedType) &&
-      !userId
-    ) {
+    if (FAVORITE_SECTION_TYPES.includes(normalizedType) && !userId) {
       return res.status(401).json({
         success: false,
         message: "Authentication required for favorites section",
       });
     }
 
-    const cacheKey = `sections:${userId || "guest"}:${JSON.stringify(req.query)}:${page}:${limit}`;
+    const cacheKey = `sections:v2:${userId || "guest"}:${cacheHash(req.query)}:${page}:${limit}`;
 
     const cached = await getCache(cacheKey);
     if (cached) return res.json(cached);
@@ -1877,7 +2067,7 @@ exports.getSectionsAds = async (req, res) => {
 
     const orderBy = getSectionOrderBy(normalizedType, req.query);
 
-    if (["favorites", "favourites", "favoriets"].includes(normalizedType)) {
+    if (FAVORITE_SECTION_TYPES.includes(normalizedType)) {
       const favorites = await prisma.AdFavorite.findMany({
         where: {
           user_id: userId,
@@ -1888,30 +2078,7 @@ exports.getSectionsAds = async (req, res) => {
         },
       });
 
-      const grouped = favorites.reduce((acc, fav) => {
-        if (!acc[fav.table_id]) acc[fav.table_id] = [];
-        acc[fav.table_id].push(fav.entity_id);
-        return acc;
-      }, {});
-
-      let ads = [];
-
-      for (const favTableId in grouped) {
-        const prismaModel = getModel(favTableId);
-        if (!prismaModel) continue;
-
-        const records = await prismaModel.findMany({
-          where: {
-            status: "ACTIVE",
-            id: {
-              in: grouped[favTableId],
-            },
-          },
-          include: adIncludeListRelations,
-        });
-
-        ads.push(...records);
-      }
+      let ads = await loadFavoriteAds(favorites, true);
 
       const favoriteOrder = new Map(
         favorites.map((fav, index) => [`${fav.table_id}_${fav.entity_id}`, index]),
@@ -1925,7 +2092,12 @@ exports.getSectionsAds = async (req, res) => {
         });
 
       const total = ads.length;
-      const data = await enrichAds(ads.slice(skip, skip + limit), userId, "list");
+      const data = await enrichAds(
+        ads.slice(skip, skip + limit),
+        userId,
+        "list",
+        req.user,
+      );
 
       const response = {
         success: true,
@@ -1954,17 +2126,20 @@ exports.getSectionsAds = async (req, res) => {
       }
 
       const [ads, total] = await Promise.all([
-        prismaModel.findMany({
-          where,
-          skip,
-          take: limit,
-          orderBy,
-          include: adIncludeListRelations,
-        }),
+        findAdsWithRelations(
+          prismaModel,
+          {
+            where,
+            skip,
+            take: limit,
+            orderBy,
+          },
+          adIncludeListRelations,
+        ),
         prismaModel.count({ where }),
       ]);
 
-      const data = await enrichAds(ads, userId, "list");
+      const data = await enrichAds(ads, userId, "list", req.user);
 
       const response = {
         success: true,
@@ -1988,12 +2163,15 @@ exports.getSectionsAds = async (req, res) => {
     const tableResults = await Promise.all(
       tables.map(async ({ prismaModel }) => {
         const [records, count] = await Promise.all([
-          prismaModel.findMany({
-            where,
-            take: takePerTable,
-            orderBy,
-            include: adIncludeListRelations,
-          }),
+          findAdsWithRelations(
+            prismaModel,
+            {
+              where,
+              take: takePerTable,
+              orderBy,
+            },
+            adIncludeListRelations,
+          ),
           prismaModel.count({ where }),
         ]);
 
@@ -2007,7 +2185,7 @@ exports.getSectionsAds = async (req, res) => {
       .sort(compareSectionAds(normalizedType, req.query))
       .slice(skip, skip + limit);
 
-    const data = await enrichAds(ads, userId, "list");
+    const data = await enrichAds(ads, userId, "list", req.user);
 
     const response = {
       success: true,
@@ -2024,33 +2202,41 @@ exports.getSectionsAds = async (req, res) => {
 
     res.json(response);
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    if (err instanceof Prisma.PrismaClientValidationError) {
+      return res.status(400).json({ message: "Invalid data" });
+    }
+
+    console.error("getSectionsAds:", err);
+    res.status(500).json({ message: "Server error" });
   }
 };
 exports.toggleFavorite = async (req, res) => {
   try {
     const userId = req.user.id;
 
-    const entity_id = Number(req.params.entity_id);
-    const table_id = Number(req.params.table_id);
+    const entity_id = parsePositiveInt(req.params.entity_id);
+    const table_id = parsePositiveInt(req.params.table_id);
 
     // =========================
     // TABLE
     // =========================
-    const prismaModel = getModel(table_id);
+    const prismaModel = table_id ? getModel(table_id) : null;
 
     if (!prismaModel) {
       return res.status(400).json({
-        message: `Model ${table.model} not found`,
+        message: "Invalid table_id",
       });
     }
 
     // =========================
     // CHECK AD EXISTS
     // =========================
-    const ad = await prismaModel.findUnique({
-      where: { id: entity_id },
-    });
+    const ad = entity_id
+      ? await prismaModel.findUnique({
+          where: { id: entity_id },
+          select: { id: true, status: true },
+        })
+      : null;
 
     if (!ad) {
       return res.status(404).json({
@@ -2070,6 +2256,13 @@ exports.toggleFavorite = async (req, res) => {
         },
       },
     });
+
+    // Only live ads can be newly favorited (removing always works).
+    if (!existing && ad.status !== "ACTIVE") {
+      return res.status(404).json({
+        message: "Ad not found",
+      });
+    }
 
     // =========================
     // TOGGLE
@@ -2096,6 +2289,7 @@ exports.toggleFavorite = async (req, res) => {
               decrement: 1,
             },
           },
+          select: { favorites_count: true },
         }),
       ]);
 
@@ -2118,6 +2312,7 @@ exports.toggleFavorite = async (req, res) => {
               increment: 1,
             },
           },
+          select: { favorites_count: true },
         }),
       ]);
 
@@ -2125,12 +2320,14 @@ exports.toggleFavorite = async (req, res) => {
     }
 
     // =========================
-    // CACHE
+    // CACHE (only this user's cached pages carry the isFavorite flag)
     // =========================
-    await deleteCachePattern("ads:list:*");
-    await deleteCachePattern("sections:*");
-    await deleteCachePattern(`userAds:${userId}:*`);
-    await deleteCachePattern(`favorites:${userId}:*`);
+    await deleteCachePatterns([
+      `ads:list:v5:${userId}:*`,
+      `sections:v2:${userId}:*`,
+      `userAds:*:${userId}:*`,
+      `favorites:${userId}:*`,
+    ]);
 
     // =========================
     // RESPONSE
@@ -2138,16 +2335,19 @@ exports.toggleFavorite = async (req, res) => {
     return res.json({
       success: true,
       isFavorite: !existing,
-      favorites_count: updatedAd.favorites_count,
+      favorites_count: Math.max(0, updatedAd.favorites_count),
       message: existing ? "Removed from favorites" : "Added to favorites",
     });
   } catch (err) {
-    console.error(err);
+    // double click: the unique constraint already holds the favorite
+    if (err.code === "P2002") {
+      return res.status(409).json({
+        success: false,
+        message: "Already in favorites",
+      });
+    }
 
-    return res.status(500).json({
-      success: false,
-      message: err.message,
-    });
+    return sendAdError(res, err, "toggleFavorite", { success: false });
   }
 };
 exports.getFavorites = async (req, res) => {
@@ -2164,46 +2364,15 @@ exports.getFavorites = async (req, res) => {
       },
     });
 
-    const grouped = {};
-
     // =========================
-    // GROUP BY TABLE
+    // FETCH ADS (all tables in parallel)
     // =========================
-    for (const fav of favorites) {
-      if (!grouped[fav.table_id]) {
-        grouped[fav.table_id] = [];
-      }
-
-      grouped[fav.table_id].push(fav.entity_id);
-    }
-
-    let ads = [];
-
-    // =========================
-    // FETCH ADS
-    // =========================
-    for (const table_id in grouped) {
-      const prismaModel = getModel(table_id);
-
-      if (!prismaModel) continue;
-
-      const records = await prismaModel.findMany({
-        where: {
-          id: {
-            in: grouped[table_id],
-          },
-        },
-
-        include: adIncludeListRelations,
-      });
-
-      ads.push(...records);
-    }
+    const ads = await loadFavoriteAds(favorites, false);
 
     // =========================
     // ENRICH
     // =========================
-    const data = await enrichAds(ads, userId, "list");
+    const data = await enrichAds(ads, userId, "list", req.user);
 
     return res.json({
       success: true,
@@ -2211,11 +2380,6 @@ exports.getFavorites = async (req, res) => {
       data,
     });
   } catch (err) {
-    console.error(err);
-
-    return res.status(500).json({
-      success: false,
-      message: err.message,
-    });
+    return sendAdError(res, err, "getFavorites", { success: false });
   }
 };

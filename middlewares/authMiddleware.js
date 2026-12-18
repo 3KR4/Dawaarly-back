@@ -1,31 +1,49 @@
 const jwt = require("jsonwebtoken");
 
-exports.authenticate = (req, res, next) => {
-  // 1️⃣ جلب الـ token من الـ headers
+// Shared by authenticate / optionalAuth.
+const readToken = (req) => {
   const authHeader = req.headers["authorization"] || req.headers["x-api-key"];
-  if (!authHeader)
-    return res.status(401).json({ message: "No token provided" });
+  if (!authHeader || typeof authHeader !== "string") return null;
 
-  // 2️⃣ لو جاي في صيغة Bearer token ناخد الجزء بعد "Bearer "
+  // Accept "Bearer <token>" or the raw token.
   const token = authHeader.startsWith("Bearer ")
-    ? authHeader.split(" ")[1]
-    : authHeader;
+    ? authHeader.slice(7).trim()
+    : authHeader.trim();
+
+  return token || null;
+};
+
+const verifyAccessToken = (token) => {
+  // Pin the algorithm so a token signed any other way is rejected.
+  const decoded = jwt.verify(token, process.env.JWT_SECRET, {
+    algorithms: ["HS256"],
+  });
+
+  const id = Number(decoded?.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    throw new Error("Invalid token payload");
+  }
+
+  return {
+    id,
+    user_type: decoded.role, // USER / SUBUSER / ADMIN
+    is_super_admin: decoded.is_super_admin === true,
+    permissions: Array.isArray(decoded.permissions) ? decoded.permissions : [],
+  };
+};
+
+exports.readToken = readToken;
+exports.verifyAccessToken = verifyAccessToken;
+
+exports.authenticate = (req, res, next) => {
+  const token = readToken(req);
+
+  if (!token) return res.status(401).json({ message: "No token provided" });
 
   try {
-    // 3️⃣ فك الـ JWT
-    const decoded = jwt.verify(token, process.env.JWT_SECRET);
-
-    // 4️⃣ هنا نخزن كل المعلومات المهمة في req.user
-    req.user = {
-      id: decoded.id,
-      user_type: decoded.role,       // user / subscriber / admin
-      is_super_admin: decoded.is_super_admin || false, // true/false
-      permissions: decoded.permissions || [],    // array of strings لو موجودة
-    };
-
-    next(); // 5️⃣ نمشي للـ route handler
+    req.user = verifyAccessToken(token);
+    next();
   } catch (err) {
-    // 6️⃣ لو فيه خطأ بالـ JWT أو منتهي
     return res.status(401).json({ message: "Invalid or expired token" });
   }
 };
