@@ -1,6 +1,64 @@
-const { PrismaClient } = require("@prisma/client");
-const prisma = new PrismaClient();
+const prisma = require("../lib/prisma");
 const { getHeroSearchFiltersMeta } = require("../utils/ads/config/heroSearchFilters");
+const { getCache, setCache, deleteCachePatterns } = require("../utils/redis");
+const { invalidateLookups } = require("../utils/lookups");
+
+// Public reference lists (with ads counts) are read on every page load and
+// are expensive (one COUNT per ad table per row). Cache them briefly; any
+// dashboard change clears them at once.
+const DATA_CACHE_TTL = 120;
+
+const withDataCache = (name, handler) => async (req, res) => {
+  const cacheKey = `data:${name}:${new URLSearchParams(
+    Object.entries(req.query)
+      .filter(([, value]) => typeof value === "string")
+      .sort(([a], [b]) => a.localeCompare(b)),
+  ).toString()}`;
+
+  const cached = await getCache(cacheKey);
+  if (cached) return res.json(cached);
+
+  const originalJson = res.json.bind(res);
+  res.json = (body) => {
+    if (res.statusCode === 200) setCache(cacheKey, body, DATA_CACHE_TTL);
+    return originalJson(body);
+  };
+
+  return handler(req, res);
+};
+
+const invalidateDataCaches = async () => {
+  invalidateLookups();
+  await deleteCachePatterns(["data:*", "ads:list:*", "sections:*", "userAds:*"]);
+};
+
+// Columns the dashboard may never write directly.
+const sanitizeItemData = (body) => {
+  const data = body && typeof body === "object" && !Array.isArray(body) ? { ...body } : {};
+  ["id", "_count", "created_at", "childsCount", "adsCount"].forEach((key) => delete data[key]);
+  return data;
+};
+
+const sendDataError = (res, error, label) => {
+  if (error?.message === "Item not found" || error?.code === "P2025") {
+    return res.status(404).json({ message: "Item not found" });
+  }
+
+  if (error?.code === "P2003") {
+    return res.status(400).json({ message: "Item is linked to other records" });
+  }
+
+  if (error?.code === "P2002") {
+    return res.status(400).json({ message: "Item already exists" });
+  }
+
+  if (error?.name === "PrismaClientValidationError") {
+    return res.status(400).json({ message: "Invalid data" });
+  }
+
+  console.error(`${label}:`, error);
+  return res.status(500).json({ message: "Server error" });
+};
 
 // =========================
 // Helpers
@@ -101,7 +159,7 @@ const getAdsCount = (item, tableId = null) => {
 // CRUD OPERATIONS
 // =========================
 
-exports.getTables = async (req, res) => {
+exports.getTables = withDataCache("getTables", async (req, res) => {
   try {
     const tables = await prisma.AllTables.findMany({
       orderBy: ORDER_BY,
@@ -150,11 +208,11 @@ exports.getTables = async (req, res) => {
 
     return res.json(result);
   } catch (error) {
-    return res.status(500).json({ message: error.message });
+    return sendDataError(res, error, "data");
   }
-};
+});
 
-exports.getHeroSearchFilters = async (req, res) => {
+exports.getHeroSearchFilters = withDataCache("getHeroSearchFilters", async (req, res) => {
   try {
     const tableId = parseId(req.query.table_id);
 
@@ -213,9 +271,9 @@ exports.getHeroSearchFilters = async (req, res) => {
       listing_route: "/ads",
     });
   } catch (error) {
-    return res.status(500).json({ message: error.message });
+    return sendDataError(res, error, "data");
   }
-};
+});
 
 exports.createItem = async (req, res) => {
   try {
@@ -226,7 +284,7 @@ exports.createItem = async (req, res) => {
       return res.status(400).json({ message: "Invalid model" });
     }
 
-    const data = req.body;
+    const data = sanitizeItemData(req.body);
 
     // 1) create item
     const item = await prismaModel.create({
@@ -264,7 +322,7 @@ exports.createItem = async (req, res) => {
 
         parent = {
           ...parentData,
-          childsCount: Object.values(parentData._count || {}).reduce(
+          childsCount: Object.values(parentData?._count || {}).reduce(
             (a, b) => a + b,
             0,
           ),
@@ -279,12 +337,14 @@ exports.createItem = async (req, res) => {
           ...item,
           childsCount: 0,
         };
+    await invalidateDataCaches();
+
     res.json({
       item: itemResponse,
       parent,
     });
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    sendDataError(res, error, "data");
   }
 };
 exports.updateItem = async (req, res) => {
@@ -297,7 +357,7 @@ exports.updateItem = async (req, res) => {
       return res.status(400).json({ message: "Invalid model" });
     }
 
-    const data = { ...req.body };
+    const data = sanitizeItemData(req.body);
     const requestedOrder =
       data.order !== undefined && data.order !== null && data.order !== ""
         ? Number(data.order)
@@ -404,11 +464,13 @@ exports.updateItem = async (req, res) => {
       };
     }
 
+    await invalidateDataCaches();
+
     res.json({
       item: finalItem,
     });
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    sendDataError(res, error, "data");
   }
 };
 exports.deleteItem = async (req, res) => {
@@ -468,7 +530,7 @@ exports.deleteItem = async (req, res) => {
 
         parent = {
           ...parentData,
-          childsCount: Object.values(parentData._count || {}).reduce(
+          childsCount: Object.values(parentData?._count || {}).reduce(
             (a, b) => a + b,
             0,
           ),
@@ -481,19 +543,21 @@ exports.deleteItem = async (req, res) => {
       });
     }
 
+    await invalidateDataCaches();
+
     res.json({
       message: "Deleted successfully",
       parent,
     });
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    sendDataError(res, error, "data");
   }
 };
 
 // =========================
 // Categories
 // =========================
-exports.getCategories = async (req, res) => {
+exports.getCategories = withDataCache("getCategories", async (req, res) => {
   try {
     const tableId = parseId(req.query.table_id);
 
@@ -516,11 +580,11 @@ exports.getCategories = async (req, res) => {
 
     res.json(result);
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    sendDataError(res, error, "data");
   }
-};
+});
 
-exports.getSubCategories = async (req, res) => {
+exports.getSubCategories = withDataCache("getSubCategories", async (req, res) => {
   try {
     const categoryId = parseId(req.query.category_id);
 
@@ -542,14 +606,14 @@ exports.getSubCategories = async (req, res) => {
       })),
     );
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    sendDataError(res, error, "data");
   }
-};
+});
 
 // =========================
 // Countries
 // =========================
-exports.getCountries = async (req, res) => {
+exports.getCountries = withDataCache("getCountries", async (req, res) => {
   try {
     const tableId = parseId(req.query.table_id);
 
@@ -574,14 +638,14 @@ exports.getCountries = async (req, res) => {
 
     res.json(result);
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    sendDataError(res, error, "data");
   }
-};
+});
 
 // =========================
 // Governorates
 // =========================
-exports.getGovernorates = async (req, res) => {
+exports.getGovernorates = withDataCache("getGovernorates", async (req, res) => {
   try {
     const countryId = parseId(req.query.country_id);
     const tableId = parseId(req.query.table_id);
@@ -608,14 +672,14 @@ exports.getGovernorates = async (req, res) => {
 
     res.json(result);
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    sendDataError(res, error, "data");
   }
-};
+});
 
 // =========================
 // Cities
 // =========================
-exports.getCities = async (req, res) => {
+exports.getCities = withDataCache("getCities", async (req, res) => {
   try {
     const governorateId = parseId(req.query.governorate_id);
     const tableId = parseId(req.query.table_id);
@@ -645,14 +709,14 @@ exports.getCities = async (req, res) => {
 
     res.json(result);
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    sendDataError(res, error, "data");
   }
-};
+});
 
 // =========================
 // Areas
 // =========================
-exports.getAreas = async (req, res) => {
+exports.getAreas = withDataCache("getAreas", async (req, res) => {
   try {
     const cityId = parseId(req.query.city_id);
     const tableId = parseId(req.query.table_id);
@@ -686,14 +750,14 @@ exports.getAreas = async (req, res) => {
 
     res.json(result);
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    sendDataError(res, error, "data");
   }
-};
+});
 
 // =========================
 // Compounds
 // =========================
-exports.getCompounds = async (req, res) => {
+exports.getCompounds = withDataCache("getCompounds", async (req, res) => {
   try {
     const areaId = parseId(req.query.area_id);
     const cityId = parseId(req.query.city_id);
@@ -745,6 +809,6 @@ exports.getCompounds = async (req, res) => {
 
     res.json(result);
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    sendDataError(res, error, "data");
   }
-};
+});

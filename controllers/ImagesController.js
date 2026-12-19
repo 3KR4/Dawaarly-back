@@ -1,6 +1,8 @@
-const { PrismaClient } = require("@prisma/client");
-const prisma = new PrismaClient();
+const prisma = require("../lib/prisma");
 const cloudinary = require("../utils/cloudinary");
+const getModel = require("../utils/ads/services/getModel");
+const { parsePositiveInt } = require("../utils/validators");
+const { deleteCachePatterns } = require("../utils/redis");
 
 const OVERLAY_PUBLIC_ID = "dawaarly_logo_shadow_xfhq09";
 const OVERLAY_GRAVITIES = [
@@ -110,19 +112,116 @@ const uploadSingleImage = (
 };
 
 // =========================
+// AUTHORIZATION
+// =========================
+// Before this, anyone could upload to (and any logged-in user could delete or
+// reorder) the images of ANY ad, blog or slider.
+const ENTITY_TYPES = new Set(["AD", "BLOG", "SLIDER"]);
+const MAX_IMAGES_PER_ENTITY = { AD: 25, BLOG: 100, SLIDER: 5 };
+// An anonymous poster uploads right after creating the ad (same browser).
+const ANONYMOUS_UPLOAD_WINDOW_MS = 2 * 60 * 60 * 1000;
+
+const isAdminUser = (user) =>
+  Boolean(user && (user.is_super_admin || user.user_type === "ADMIN"));
+
+const canManageAnyAd = (user) =>
+  Boolean(
+    user &&
+      (user.is_super_admin ||
+        (user.user_type === "ADMIN" &&
+          (user.permissions?.includes("UPDATE_AD") ||
+            user.permissions?.includes("CREATE_AD")))),
+  );
+
+const deny = (status, message) => ({ ok: false, status, message });
+
+const authorizeEntity = async (req, { entityType, entityId, tableId, action }) => {
+  const user = req.user;
+
+  if (entityType !== "AD") {
+    if (!user) return deny(401, "No token provided");
+    return isAdminUser(user) ? { ok: true } : deny(403, "Forbidden");
+  }
+
+  const prismaModel = tableId ? getModel(tableId) : null;
+  if (!prismaModel) return deny(400, "Invalid table_id");
+
+  const ad = await prismaModel.findUnique({
+    where: { id: entityId },
+    select: {
+      id: true,
+      admin_id: true,
+      subuser_id: true,
+      user_id: true,
+      anonymous_id: true,
+      created_at: true,
+    },
+  });
+
+  if (!ad) return deny(404, "Ad not found");
+
+  if (user) {
+    const isOwner = [ad.admin_id, ad.subuser_id, ad.user_id]
+      .filter(Boolean)
+      .includes(user.id);
+
+    return isOwner || canManageAnyAd(user) ? { ok: true } : deny(403, "Not allowed");
+  }
+
+  // Guest: only uploading to the anonymous ad they just created, from the
+  // same IP that created it.
+  if (action !== "upload" || !ad.anonymous_id) {
+    return deny(401, "No token provided");
+  }
+
+  if (Date.now() - new Date(ad.created_at).getTime() > ANONYMOUS_UPLOAD_WINDOW_MS) {
+    return deny(403, "Not allowed");
+  }
+
+  const anonymous = await prisma.Anonymous.findUnique({
+    where: { id: ad.anonymous_id },
+    select: { ip_address: true },
+  });
+
+  const requestIp = req.ip || req.socket?.remoteAddress || null;
+
+  if (!anonymous?.ip_address || anonymous.ip_address !== requestIp) {
+    return deny(403, "Not allowed");
+  }
+
+  return { ok: true };
+};
+
+const parseEntityParams = (params) => {
+  const entityType = String(params.entity_type || "").toUpperCase();
+  const entityId = parsePositiveInt(params.entity_id);
+  const tableId =
+    params.table_id === undefined ? null : parsePositiveInt(params.table_id);
+
+  return { entityType, entityId, tableId };
+};
+
+const imageCaches = (entityType) =>
+  deleteCachePatterns(
+    entityType === "AD"
+      ? ["ads:list:*", "userAds:*", "sections:*"]
+      : entityType === "SLIDER"
+        ? ["sliders:*"]
+        : ["blogs:*"],
+  );
+
+// =========================
 // UPLOAD IMAGES
 // =========================
 exports.uploadImages = async (req, res) => {
   try {
-    const entityType = req.params.entity_type; // AD | BLOG | SLIDER
-    const entityId = Number(req.params.entity_id);
-    const tableId = req.params.table_id ? Number(req.params.table_id) : null;
+    const { entityType, entityId, tableId } = parseEntityParams(req.params);
 
     const coverIndex =
       req.body.cover_index !== undefined ? Number(req.body.cover_index) : 0;
     const requestedOrders = normalizeOrderValues(req.body.orders);
 
-    if (!entityType || !entityId) {
+    if (!ENTITY_TYPES.has(entityType) || !entityId) {
       return res.status(400).json({
         message: "entity_type and entity_id are required",
       });
@@ -134,14 +233,40 @@ exports.uploadImages = async (req, res) => {
       });
     }
 
-    const lastImage = await prisma.Images.findFirst({
-      where: {
-        entity_type: entityType,
-        entity_id: entityId,
-        ...(tableId !== null ? { table_id: tableId } : {}),
-      },
-      orderBy: [{ order: "desc" }, { id: "desc" }],
+    const access = await authorizeEntity(req, {
+      entityType,
+      entityId,
+      tableId,
+      action: "upload",
     });
+
+    if (!access.ok) {
+      return res.status(access.status).json({ message: access.message });
+    }
+
+    // AD images are keyed by (table, ad); blog / slider images use table 0.
+    const storedTableId = entityType === "AD" ? tableId : null;
+    const scope = {
+      entity_type: entityType,
+      entity_id: entityId,
+      ...(storedTableId !== null ? { table_id: storedTableId } : {}),
+    };
+
+    const [lastImage, existingCount] = await Promise.all([
+      prisma.Images.findFirst({
+        where: scope,
+        orderBy: [{ order: "desc" }, { id: "desc" }],
+        select: { order: true },
+      }),
+      prisma.Images.count({ where: scope }),
+    ]);
+
+    if (existingCount + req.files.length > MAX_IMAGES_PER_ENTITY[entityType]) {
+      return res.status(400).json({
+        message: `Maximum ${MAX_IMAGES_PER_ENTITY[entityType]} images allowed`,
+      });
+    }
+
     const nextOrderStart = lastImage ? lastImage.order + 1 : 0;
 
     const uploadedImages = await Promise.all(
@@ -150,12 +275,14 @@ exports.uploadImages = async (req, res) => {
           file,
           entityType,
           entityId,
-          tableId,
+          storedTableId,
           requestedOrders[index] ?? nextOrderStart + index,
           index === coverIndex,
         ),
       ),
     );
+
+    await imageCaches(entityType);
 
     const response = uploadedImages.map((img) => ({
       id: img.id,
@@ -166,13 +293,46 @@ exports.uploadImages = async (req, res) => {
 
     return res.status(201).json(response);
   } catch (err) {
-    console.error(err);
+    console.error("uploadImages:", err);
 
     return res.status(500).json({
       message: "Server Error",
-      error: err.message,
     });
   }
+};
+
+// Loads an image and checks it belongs to the entity in the URL and that the
+// caller may manage that entity.
+const loadManagedImage = async (req) => {
+  const { entityType, entityId } = parseEntityParams(req.params);
+  const imageId = parsePositiveInt(req.params.imageId);
+
+  if (!ENTITY_TYPES.has(entityType) || !entityId || !imageId) {
+    return { error: deny(400, "Invalid image or entity id") };
+  }
+
+  const image = await prisma.Images.findUnique({
+    where: { id: imageId },
+  });
+
+  if (!image) {
+    return { error: deny(404, "Image not found") };
+  }
+
+  if (image.entity_type !== entityType || image.entity_id !== entityId) {
+    return { error: deny(400, "Image does not belong to the entity") };
+  }
+
+  const access = await authorizeEntity(req, {
+    entityType,
+    entityId,
+    tableId: image.table_id,
+    action: "manage",
+  });
+
+  if (!access.ok) return { error: access };
+
+  return { image, entityType, entityId, imageId };
 };
 
 // =========================
@@ -180,23 +340,12 @@ exports.uploadImages = async (req, res) => {
 // =========================
 exports.deleteImage = async (req, res) => {
   try {
-    const entityType = req.params.entity_type;
-    const entityId = Number(req.params.entity_id);
-    const imageId = Number(req.params.imageId);
-
-    const image = await prisma.Images.findUnique({
-      where: { id: imageId },
-    });
-
-    if (!image) {
-      return res.status(404).json({ message: "Image not found" });
+    const loaded = await loadManagedImage(req);
+    if (loaded.error) {
+      return res.status(loaded.error.status).json({ message: loaded.error.message });
     }
 
-    if (image.entity_type !== entityType || image.entity_id !== entityId) {
-      return res.status(400).json({
-        message: "Image does not belong to the entity",
-      });
-    }
+    const { image, entityType, entityId, imageId } = loaded;
 
     await cloudinary.uploader.destroy(image.public_id);
 
@@ -242,13 +391,14 @@ exports.deleteImage = async (req, res) => {
       });
     });
 
+    await imageCaches(entityType);
+
     return res.status(200).json({ message: "Image deleted successfully" });
   } catch (err) {
-    console.error(err);
+    console.error("deleteImage:", err);
 
     return res.status(500).json({
       message: "Server Error",
-      error: err.message,
     });
   }
 };
@@ -258,27 +408,19 @@ exports.deleteImage = async (req, res) => {
 // =========================
 exports.updateImage = async (req, res) => {
   try {
-    const entityType = req.params.entity_type;
-    const entityId = Number(req.params.entity_id);
-    const imageId = Number(req.params.imageId);
+    const loaded = await loadManagedImage(req);
+    if (loaded.error) {
+      return res.status(loaded.error.status).json({ message: loaded.error.message });
+    }
+
+    const { image, entityType, entityId, imageId } = loaded;
 
     const is_cover = req.body.is_cover;
     const order = req.body.order;
+    const nextOrder = order !== undefined ? Number(order) : image.order;
 
-    const image = await prisma.Images.findUnique({
-      where: { id: imageId },
-    });
-
-    if (!image) {
-      return res.status(404).json({
-        message: "Image not found",
-      });
-    }
-
-    if (image.entity_type !== entityType || image.entity_id !== entityId) {
-      return res.status(400).json({
-        message: "Image does not belong to the entity",
-      });
+    if (!Number.isInteger(nextOrder) || nextOrder < 0 || nextOrder > 100000) {
+      return res.status(400).json({ message: "order must be a non-negative integer" });
     }
 
     // =========================
@@ -289,6 +431,10 @@ exports.updateImage = async (req, res) => {
         where: {
           entity_type: entityType,
           entity_id: entityId,
+          // without this, the cover of a same-id ad in another table was reset
+          ...(image.table_id !== null && image.table_id !== undefined
+            ? { table_id: image.table_id }
+            : {}),
         },
         data: { is_cover: false },
       });
@@ -302,17 +448,18 @@ exports.updateImage = async (req, res) => {
             ? is_cover === true || is_cover === "true"
             : image.is_cover,
 
-        order: order !== undefined ? Number(order) : image.order,
+        order: nextOrder,
       },
     });
 
+    await imageCaches(entityType);
+
     return res.status(200).json({ message: "Image updated successfully" });
   } catch (err) {
-    console.error(err);
+    console.error("updateImage:", err);
 
     return res.status(500).json({
       message: "Server Error",
-      error: err.message,
     });
   }
 };

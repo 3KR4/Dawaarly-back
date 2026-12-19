@@ -1,5 +1,5 @@
 const crypto = require("crypto");
-const { PrismaClient } = require("@prisma/client");
+const prisma = require("../lib/prisma");
 const getModel = require("./ads/services/getModel");
 const {
   sendAdExpiryWarningEmail,
@@ -7,7 +7,6 @@ const {
   sendAdRenewedEmail,
 } = require("./sendEmail");
 
-const prisma = new PrismaClient();
 
 const ACTIVE_DURATION_DAYS = 30;
 const WARNING_BEFORE_DAYS = 3;
@@ -393,10 +392,13 @@ const renewAdLifecycle = async (tableId, ad) => {
   const owner = getOwnerDescriptor(ad, ownerRecord);
 
   if (owner?.email) {
-    await sendAdRenewedEmail({
+    // The renewal is saved already; a mail failure must not undo the response.
+    sendAdRenewedEmail({
       to: owner.email,
       adTitle: ad.title,
       expiresAt,
+    }).catch((error) => {
+      console.error("Failed to send ad renewed email:", error.message);
     });
   }
 
@@ -444,25 +446,25 @@ const runAdLifecycleMaintenance = async ({ force = false } = {}) => {
   let expiredCount = 0;
   let warnedCount = 0;
 
-  for (const lifecycle of expiringNow) {
-    const prismaModel = getModel(lifecycle.table_id);
+  // One UPDATE per table instead of a read + write per ad.
+  const expiringByTable = expiringNow.reduce((groups, lifecycle) => {
+    (groups[lifecycle.table_id] ||= []).push(lifecycle.entity_id);
+    return groups;
+  }, {});
+
+  for (const [tableId, ids] of Object.entries(expiringByTable)) {
+    const prismaModel = getModel(tableId);
     if (!prismaModel) continue;
 
-    const ad = await prismaModel.findUnique({
-      where: { id: lifecycle.entity_id },
-    });
-
-    if (!ad || ad.status !== "ACTIVE") continue;
-
-    await prismaModel.update({
-      where: { id: ad.id },
+    const result = await prismaModel.updateMany({
+      where: { id: { in: ids }, status: "ACTIVE" },
       data: {
         status: "EXPIRED",
         status_changed_at: new Date(),
       },
     });
 
-    expiredCount += 1;
+    expiredCount += result.count;
   }
 
   for (const lifecycle of warningCandidates) {

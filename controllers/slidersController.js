@@ -1,5 +1,22 @@
-const { PrismaClient } = require("@prisma/client");
-const prisma = new PrismaClient();
+const prisma = require("../lib/prisma");
+const { getCache, setCache, deleteCachePatterns } = require("../utils/redis");
+
+const invalidateSliderCaches = () => deleteCachePatterns(["sliders:*"]);
+
+// new URL() also accepts javascript:/data: links, which would run script when
+// a visitor clicks the slide. Only web links and site-relative paths pass.
+const normalizeSliderLink = (link) => {
+  const trimmed = link.trim();
+
+  if (trimmed.startsWith("/") && !trimmed.startsWith("//")) return trimmed;
+
+  const url = new URL(trimmed);
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    throw new Error("unsupported protocol");
+  }
+
+  return url.toString();
+};
 
 const parseLocalizedText = (value) => {
   if (value === null || value === undefined) return null;
@@ -104,7 +121,7 @@ exports.createSlider = async (req, res) => {
         }
 
         try {
-          normalizedLink = new URL(link.trim()).toString();
+          normalizedLink = normalizeSliderLink(link);
         } catch {
           return res.status(400).json({
             message: "link must be a valid URL",
@@ -160,14 +177,16 @@ exports.createSlider = async (req, res) => {
       },
     });
 
+    await invalidateSliderCaches();
+
     res.status(201).json({
       ...formatSlider(slider),
       message: "slide has been created successfully",
     });
   } catch (error) {
+    console.error("sliders:", error);
     res.status(500).json({
       message: "Server error",
-      error: error.message,
     });
   }
 };
@@ -273,7 +292,7 @@ exports.updateSlider = async (req, res) => {
         }
 
         try {
-          data.link = new URL(link.trim()).toString();
+          data.link = normalizeSliderLink(link);
         } catch {
           return res.status(400).json({
             message: "link must be a valid URL",
@@ -321,13 +340,14 @@ exports.updateSlider = async (req, res) => {
       where: { id: sliderId },
       data,
     });
+    await invalidateSliderCaches();
     res.json({
       message: "slide has updated successfully",
     });
   } catch (error) {
+    console.error("sliders:", error);
     res.status(500).json({
       message: "Server error",
-      error: error.message,
     });
   }
 };
@@ -356,13 +376,27 @@ exports.deleteSlider = async (req, res) => {
       where: { id: sliderId },
     });
 
+    // the slide's image rows / files are orphaned otherwise
+    const images = await prisma.Images.findMany({
+      where: { entity_type: "SLIDER", entity_id: sliderId },
+      select: { public_id: true },
+    });
+    const cloudinary = require("../utils/cloudinary");
+    await Promise.allSettled(
+      images.map((img) => cloudinary.uploader.destroy(img.public_id)),
+    );
+    await prisma.Images.deleteMany({
+      where: { entity_type: "SLIDER", entity_id: sliderId },
+    });
+    await invalidateSliderCaches();
+
     res.json({
       message: "Slider deleted",
     });
   } catch (error) {
+    console.error("sliders:", error);
     res.status(500).json({
       message: "Server error",
-      error: error.message,
     });
   }
 };
@@ -402,9 +436,9 @@ exports.getOneSlider = async (req, res) => {
       image: image || null,
     });
   } catch (error) {
+    console.error("sliders:", error);
     res.status(500).json({
       message: "Server error",
-      error: error.message,
     });
   }
 };
@@ -422,7 +456,7 @@ exports.getSliders = async (req, res) => {
 
     const where = isAdmin ? {} : { is_active: true };
 
-    if (active_only !== undefined) {
+    if (active_only !== undefined && isAdmin) {
       if (typeof active_only === "string") {
         if (active_only.toLowerCase() === "true") where.is_active = true;
         else if (active_only.toLowerCase() === "false") where.is_active = false;
@@ -436,6 +470,20 @@ exports.getSliders = async (req, res) => {
           message: "active_only must be true or false",
         });
       }
+    }
+
+    if (active_only !== undefined && typeof active_only !== "string") {
+      return res.status(400).json({
+        message: "active_only must be true or false",
+      });
+    }
+
+    // Visitors always get active slides only, so their list is cacheable.
+    const cacheKey = isAdmin ? null : `sliders:public:${pageNumber}:${limitNumber}`;
+
+    if (cacheKey) {
+      const cached = await getCache(cacheKey);
+      if (cached) return res.json(cached);
     }
 
     const [sliders, total] = await Promise.all([
@@ -478,7 +526,7 @@ exports.getSliders = async (req, res) => {
       image: imagesMap[slider.id] || null,
     }));
 
-    res.json({
+    const response = {
       data: formatted,
       pagination: {
         total,
@@ -486,11 +534,15 @@ exports.getSliders = async (req, res) => {
         limit: limitNumber,
         totalPages: Math.ceil(total / limitNumber),
       },
-    });
+    };
+
+    if (cacheKey) await setCache(cacheKey, response, 300);
+
+    res.json(response);
   } catch (error) {
+    console.error("sliders:", error);
     res.status(500).json({
       message: "Server error",
-      error: error.message,
     });
   }
 };

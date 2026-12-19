@@ -3,6 +3,16 @@ const { Resend } = require("resend");
 const resend = new Resend(process.env.RESEND_API_KEY);
 const fromEmail = process.env.RESEND_FROM_EMAIL || "no-reply@dawaarly.com";
 
+// Ad titles, reasons and owner names come from users: never put them in an
+// email as raw HTML.
+const escapeHtml = (value) =>
+  String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+
 exports.sendVerificationEmail = async (to, code) => {
   if (!process.env.RESEND_API_KEY) {
     throw new Error("RESEND_API_KEY is not configured");
@@ -131,7 +141,7 @@ exports.sendPendingAdReviewEmail = async ({
 
   const appUrl = process.env.FRONTEND_URL || process.env.BASE_URL || "https://dawaarly.com";
   const reviewUrl = `${appUrl.replace(/\/$/, "")}/dashboard/ads/form?dep=${tableId}&id=${adId}`;
-  const safeTitle = adTitle || `Ad #${adId}`;
+  const safeTitle = escapeHtml(adTitle || `Ad #${adId}`);
 
   const { data, error } = await resend.emails.send({
     from: `"Dawaarly" <${fromEmail}>`,
@@ -200,7 +210,7 @@ exports.sendAdStatusDecisionEmail = async ({
     throw new Error("RESEND_API_KEY is not configured");
   }
 
-  const safeTitle = adTitle || "Your ad";
+  const safeTitle = escapeHtml(adTitle || "Your ad");
   const isAccepted = status === "ACTIVE";
   const decisionText = isAccepted ? "accepted and published" : "rejected";
   const changedAtText = new Date(changedAt || Date.now()).toLocaleString("en-GB", {
@@ -239,7 +249,7 @@ exports.sendAdStatusDecisionEmail = async ({
                     </p>
                     ${
                       !isAccepted && reason
-                        ? `<p style="font-size:14px; color:#666; margin:0; background:#fff4f4; padding:12px; border-radius:8px;">Reject reason: ${reason}</p>`
+                        ? `<p style="font-size:14px; color:#666; margin:0; background:#fff4f4; padding:12px; border-radius:8px;">Reject reason: ${escapeHtml(reason)}</p>`
                         : ""
                     }
                   </td>
@@ -276,7 +286,7 @@ exports.sendAdExpiryWarningEmail = async ({
     throw new Error("RESEND_API_KEY is not configured");
   }
 
-  const safeTitle = adTitle || "Your ad";
+  const safeTitle = escapeHtml(adTitle || "Your ad");
   const expiresAtText = new Date(expiresAt).toLocaleString("en-GB", {
     timeZone: "Africa/Cairo",
   });
@@ -377,11 +387,11 @@ exports.sendAdRenewalRequestEmail = async ({
                 <tr>
                   <td style="padding:22px;">
                     <p style="font-size:16px; color:#333; margin:0 0 14px;">
-                      ${ownerName || "A client"} requested renewal for <strong>${adTitle || "an ad"}</strong>.
+                      ${escapeHtml(ownerName || "A client")} requested renewal for <strong>${escapeHtml(adTitle || "an ad")}</strong>.
                     </p>
-                    <p style="font-size:14px; color:#666; margin:0 0 8px;">Owner type: ${ownerType || "-"}</p>
-                    <p style="font-size:14px; color:#666; margin:0 0 8px;">Email: ${ownerEmail || "-"}</p>
-                    <p style="font-size:14px; color:#666; margin:0 0 20px;">Phone: ${ownerPhone || "-"}</p>
+                    <p style="font-size:14px; color:#666; margin:0 0 8px;">Owner type: ${escapeHtml(ownerType || "-")}</p>
+                    <p style="font-size:14px; color:#666; margin:0 0 8px;">Email: ${escapeHtml(ownerEmail || "-")}</p>
+                    <p style="font-size:14px; color:#666; margin:0 0 20px;">Phone: ${escapeHtml(ownerPhone || "-")}</p>
                     ${
                       dashboardUrl
                         ? `<a href="${dashboardUrl}" style="display:inline-block; background:#8f59f2; color:#fff; text-decoration:none; padding:12px 22px; border-radius:8px; font-weight:bold;">Open ad in dashboard</a>`
@@ -448,7 +458,7 @@ exports.sendAdRenewedEmail = async ({
                 <tr>
                   <td style="padding:22px; text-align:center;">
                     <p style="font-size:16px; color:#333; margin:0 0 10px;">
-                      Your ad <strong>${adTitle || "Your ad"}</strong> has been renewed by the admin.
+                      Your ad <strong>${escapeHtml(adTitle || "Your ad")}</strong> has been renewed by the admin.
                     </p>
                     <p style="font-size:14px; color:#666; margin:0;">
                       New expiration date: ${expiresAtText}

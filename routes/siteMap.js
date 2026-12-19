@@ -1,8 +1,7 @@
 const express = require("express");
 const router = express.Router();
-const { PrismaClient } = require("@prisma/client");
 
-const prisma = new PrismaClient();
+const prisma = require("../lib/prisma");
 
 // 🔥 خليها env عشان بعدين
 const BASE_URL = process.env.BASE_URL || "http://localhost:3000";

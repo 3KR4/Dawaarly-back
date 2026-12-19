@@ -7,12 +7,13 @@ const {
   deleteImage,
   updateImage
 } = require("../controllers/ImagesController");
-const multer = require("multer");
-const upload = multer();
+const { upload } = require("../middlewares/upload");
+const { uploadLimiter } = require("../middlewares/rateLimiters");
 
 router.post(
   "/:entity_type/:table_id/:entity_id",
   optionalAuth,
+  uploadLimiter,
   upload.array("files"),
   uploadImages,
 );

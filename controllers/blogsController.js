@@ -1,8 +1,14 @@
-const { PrismaClient } = require("@prisma/client");
-const prisma = new PrismaClient();
+const prisma = require("../lib/prisma");
 const cloudinary = require("../utils/cloudinary");
 const { pagination } = require("../utils/pagination");
 const slugify = require("slugify");
+const { getCache, setCache, deleteCachePatterns } = require("../utils/redis");
+const { parsePositiveInt } = require("../utils/validators");
+
+const isAdminUser = (user) =>
+  Boolean(user && (user.is_super_admin || user.user_type === "ADMIN"));
+
+const invalidateBlogCaches = () => deleteCachePatterns(["blogs:*", "search:*"]);
 
 const normalizeTags = (tags) => {
   if (tags === undefined) return undefined;
@@ -59,6 +65,32 @@ const parseContent = (content) => {
   }
 };
 
+// Text fields: undefined = not sent; otherwise must be a string within limits.
+const TEXT_LIMITS = {
+  title_en: 191,
+  title_ar: 191,
+  description_en: 1200,
+  description_ar: 1200,
+  meta_title_en: 191,
+  meta_title_ar: 191,
+  meta_desc_en: 191,
+  meta_desc_ar: 191,
+};
+
+const findInvalidTextField = (body) =>
+  Object.entries(TEXT_LIMITS).find(([field, max]) => {
+    const value = body[field];
+    if (value === undefined || value === null) return false;
+    return typeof value !== "string" || value.length > max;
+  })?.[0];
+
+const parsePublished = (value) => {
+  if (value === undefined) return undefined;
+  if (value === true || value === "true" || value === 1 || value === "1") return true;
+  if (value === false || value === "false" || value === 0 || value === "0") return false;
+  return null;
+};
+
 // =============================
 // Helper: Resolve Images inside blocks
 // =============================
@@ -76,16 +108,10 @@ const resolveContentImages = (content, imageMap) => {
   });
 };
 
+// 2 queries instead of 3: record the unique reach first, then one UPDATE.
 const trackBlogView = async ({ blogId, userId, ip }) => {
-  // ===== 1. views (always increment)
-  await prisma.Blogs.update({
-    where: { id: blogId },
-    data: {
-      views_count: { increment: 1 },
-    },
-  });
+  let isNewReach = false;
 
-  // ===== 2. reach (unique per user/ip)
   try {
     await prisma.BlogReach.create({
       data: {
@@ -94,17 +120,18 @@ const trackBlogView = async ({ blogId, userId, ip }) => {
         ip_address: userId ? null : ip,
       },
     });
-
-    // لو أول مرة → زوّد reach
-    await prisma.Blogs.update({
-      where: { id: blogId },
-      data: {
-        reach_count: { increment: 1 },
-      },
-    });
+    isNewReach = true;
   } catch (err) {
     // duplicate → خلاص الشخص ده counted قبل كده
   }
+
+  await prisma.Blogs.update({
+    where: { id: blogId },
+    data: {
+      views_count: { increment: 1 },
+      ...(isNewReach && { reach_count: { increment: 1 } }),
+    },
+  });
 };
 
 // =============================
@@ -132,9 +159,17 @@ exports.createBlog = async (req, res) => {
       });
     }
 
-    let slug = slugify(title_en, { lower: true, strict: true });
+    const invalidField = findInvalidTextField(req.body);
+    if (invalidField) {
+      return res.status(400).json({ message: `Invalid ${invalidField}` });
+    }
 
-    const exists = await prisma.Blogs.findFirst({ where: { slug } });
+    let slug = slugify(title_en, { lower: true, strict: true }) || `blog-${Date.now()}`;
+
+    const exists = await prisma.Blogs.findFirst({
+      where: { slug },
+      select: { id: true },
+    });
 
     if (exists) {
       slug = `${slug}-${Date.now()}`;
@@ -164,9 +199,12 @@ exports.createBlog = async (req, res) => {
       },
     });
 
+    await invalidateBlogCaches();
+
     res.status(201).json(blog);
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    console.error("createBlog:", error);
+    res.status(500).json({ message: "Server error" });
   }
 };
 
@@ -175,7 +213,7 @@ exports.createBlog = async (req, res) => {
 // =============================
 exports.updateBlog = async (req, res) => {
   try {
-    const blogId = Number(req.params.id);
+    const blogId = parsePositiveInt(req.params.id);
 
     const {
       title_en,
@@ -189,11 +227,25 @@ exports.updateBlog = async (req, res) => {
       meta_desc_en,
       meta_desc_ar,
       tags,
-      is_published,
     } = req.body;
+
+    if (!blogId) {
+      return res.status(404).json({ message: "Blog not found" });
+    }
+
+    const invalidField = findInvalidTextField(req.body);
+    if (invalidField) {
+      return res.status(400).json({ message: `Invalid ${invalidField}` });
+    }
+
+    const is_published = parsePublished(req.body.is_published);
+    if (is_published === null) {
+      return res.status(400).json({ message: "is_published must be true or false" });
+    }
 
     const existing = await prisma.Blogs.findUnique({
       where: { id: blogId },
+      select: { id: true },
     });
 
     if (!existing) {
@@ -233,9 +285,12 @@ exports.updateBlog = async (req, res) => {
       },
     });
 
+    await invalidateBlogCaches();
+
     res.json(updated);
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    console.error("updateBlog:", error);
+    res.status(500).json({ message: "Server error" });
   }
 };
 
@@ -244,11 +299,14 @@ exports.updateBlog = async (req, res) => {
 // =============================
 exports.deleteBlog = async (req, res) => {
   try {
-    const blogId = Number(req.params.id);
+    const blogId = parsePositiveInt(req.params.id);
 
-    const existing = await prisma.Blogs.findUnique({
-      where: { id: blogId },
-    });
+    const existing = blogId
+      ? await prisma.Blogs.findUnique({
+          where: { id: blogId },
+          select: { id: true },
+        })
+      : null;
 
     if (!existing) {
       return res.status(404).json({ message: "Blog not found" });
@@ -276,9 +334,12 @@ exports.deleteBlog = async (req, res) => {
       where: { id: blogId },
     });
 
+    await invalidateBlogCaches();
+
     res.json({ message: "Blog deleted" });
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    console.error("deleteBlog:", error);
+    res.status(500).json({ message: "Server error" });
   }
 };
 
@@ -288,10 +349,24 @@ exports.deleteBlog = async (req, res) => {
 exports.getBlogs = async (req, res) => {
   try {
     const { page, limit, skip } = pagination(req.query);
-    const { search, status } = req.query;
+    const { status } = req.query;
+    const search =
+      req.query.search !== undefined
+        ? String(req.query.search).trim().slice(0, 100)
+        : "";
 
-    const isAdmin = req.user?.user_type === "ADMIN";
+    const isAdmin = isAdminUser(req.user);
     const canViewAllStatuses = isAdmin && req.query.scope === "dashboard";
+
+    // Public listing only depends on page / limit / search: cache it.
+    const cacheKey = canViewAllStatuses
+      ? null
+      : `blogs:list:${page}:${limit}:${encodeURIComponent(search)}`;
+
+    if (cacheKey) {
+      const cached = await getCache(cacheKey);
+      if (cached) return res.json(cached);
+    }
 
     let where = {};
 
@@ -306,13 +381,14 @@ exports.getBlogs = async (req, res) => {
       if (status === "unpublished") where.is_published = false;
     }
 
-    // ✅ search (اختياري)
+    // ✅ search (اختياري). MySQL collations are already case-insensitive;
+    // Prisma's `mode: "insensitive"` is Postgres-only and made this crash.
     if (search) {
       where.OR = [
-        { title_en: { contains: search, mode: "insensitive" } },
-        { title_ar: { contains: search, mode: "insensitive" } },
-        { description_en: { contains: search, mode: "insensitive" } },
-        { description_ar: { contains: search, mode: "insensitive" } },
+        { title_en: { contains: search } },
+        { title_ar: { contains: search } },
+        { description_en: { contains: search } },
+        { description_ar: { contains: search } },
       ];
     }
 
@@ -344,8 +420,6 @@ exports.getBlogs = async (req, res) => {
             },
           },
 
-          // ⚠️ خلي بالك من دي
-          // لو مش موجودين في schema امسحهم
           views_count: true,
           reach_count: true,
 
@@ -357,12 +431,15 @@ exports.getBlogs = async (req, res) => {
 
     const blogIds = blogs.map((b) => b.id);
 
-    const images = await prisma.Images.findMany({
-      where: {
-        entity_type: "BLOG",
-        entity_id: { in: blogIds },
-      },
-    });
+    const images = blogIds.length
+      ? await prisma.Images.findMany({
+          where: {
+            entity_type: "BLOG",
+            entity_id: { in: blogIds },
+            is_cover: true,
+          },
+        })
+      : [];
 
     const coverMap = {};
 
@@ -377,7 +454,7 @@ exports.getBlogs = async (req, res) => {
       image: coverMap[blog.id] || null,
     }));
 
-    res.json({
+    const response = {
       data,
       pagination: {
         total,
@@ -385,9 +462,14 @@ exports.getBlogs = async (req, res) => {
         limit,
         totalPages: Math.ceil(total / limit),
       },
-    });
+    };
+
+    if (cacheKey) await setCache(cacheKey, response, 120);
+
+    res.json(response);
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    console.error("getBlogs:", error);
+    res.status(500).json({ message: "Server error" });
   }
 };
 // =============================
@@ -395,9 +477,9 @@ exports.getBlogs = async (req, res) => {
 // =============================
 exports.getOneBlog = async (req, res) => {
   try {
-    const { slug } = req.params;
+    const slug = String(req.params.slug || "").slice(0, 255);
 
-    const isAdmin = req.user?.user_type === "ADMIN";
+    const isAdmin = isAdminUser(req.user);
     const canViewUnpublished = isAdmin && req.query.scope === "dashboard";
 
     const blog = await prisma.Blogs.findUnique({
@@ -420,21 +502,21 @@ exports.getOneBlog = async (req, res) => {
       return res.status(404).json({ message: "Blog not found" });
     }
 
-    // ✅ track views + reach
-    await trackBlogView({
-      blogId: blog.id,
-      userId: req.user?.id,
-      ip: req.ip,
-    });
-
-    // ===== images logic =====
-    const images = await prisma.Images.findMany({
-      where: {
-        entity_type: "BLOG",
-        entity_id: blog.id,
-      },
-      orderBy: { order: "asc" },
-    });
+    // ✅ track views + reach, in parallel with loading the images
+    const [, images] = await Promise.all([
+      trackBlogView({
+        blogId: blog.id,
+        userId: req.user?.id,
+        ip: req.ip,
+      }),
+      prisma.Images.findMany({
+        where: {
+          entity_type: "BLOG",
+          entity_id: blog.id,
+        },
+        orderBy: { order: "asc" },
+      }),
+    ]);
 
     const imageMap = {};
     let cover = null;
@@ -454,6 +536,7 @@ exports.getOneBlog = async (req, res) => {
       content_ar,
     });
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    console.error("getOneBlog:", error);
+    res.status(500).json({ message: "Server error" });
   }
 };
