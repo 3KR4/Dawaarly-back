@@ -96,6 +96,13 @@ const accountLimiter = createLimiter({
   message: "Too many requests, please try again later",
 });
 
+// Renewal requests e-mail every admin: keep them rare per IP.
+const renewalLimiter = createLimiter({
+  windowMs: 60 * 60 * 1000,
+  limit: 20,
+  message: "Too many requests, please try again later",
+});
+
 const searchLimiter = createLimiter({
   windowMs: 60 * 1000,
   limit: 120,
@@ -109,6 +116,7 @@ module.exports = {
   loginAccountLimiter,
   accountLimiter,
   createAdLimiter,
+  renewalLimiter,
   uploadLimiter,
   searchLimiter,
 };

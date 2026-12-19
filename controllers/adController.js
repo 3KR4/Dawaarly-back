@@ -22,6 +22,15 @@ const {
   sendPendingAdReviewEmail,
   sendAdStatusDecisionEmail,
 } = require("../utils/sendEmail");
+const {
+  computeLifecycleMeta,
+  ensureLifecycleForActivation,
+  getLifecycleRecord,
+  loadLifecycleMap,
+  requestRenewal,
+  renewAdLifecycle,
+  runAdLifecycleMaintenance,
+} = require("../utils/adLifecycle");
 
 const PENDING_AD_REVIEW_EMAIL =
   process.env.PENDING_AD_REVIEW_EMAIL || "mouhamedmahmoud820@gmail.com";
@@ -199,6 +208,16 @@ const invalidateAdCaches = () =>
     "data:*",
   ]);
 
+// Expires / warns ads in the background (it runs at most every 15 minutes,
+// see utils/adLifecycle, plus an hourly cron). Requests never wait for it.
+const kickLifecycleMaintenance = () => {
+  runAdLifecycleMaintenance()
+    .then((result) => (result?.expiredCount > 0 ? invalidateAdCaches() : null))
+    .catch((error) =>
+      console.error("Ad lifecycle maintenance failed:", error.message),
+    );
+};
+
 const listDetailFields = [
   "furnished",
   "bedrooms",
@@ -343,7 +362,7 @@ async function enrichAds(ads, userId = null, mode = "list", viewer = null) {
     ...new Set(ads.map((ad) => ad.anonymous_id).filter(Boolean)),
   ];
 
-  const [images, favorites, users, anonymousOwners] = await Promise.all([
+  const [images, favorites, users, anonymousOwners, lifecycleMap] = await Promise.all([
     prisma.images.findMany({
       where: { OR: tableFilters },
       orderBy: {
@@ -366,6 +385,7 @@ async function enrichAds(ads, userId = null, mode = "list", viewer = null) {
             phone: true,
             user_type: true,
             created_at: true,
+            active_ads_count: true,
           },
         })
       : [],
@@ -381,6 +401,7 @@ async function enrichAds(ads, userId = null, mode = "list", viewer = null) {
           },
         })
       : [],
+    loadLifecycleMap(ads),
   ]);
 
   const usersById = Object.fromEntries(users.map((user) => [user.id, user]));
@@ -477,6 +498,8 @@ async function enrichAds(ads, userId = null, mode = "list", viewer = null) {
         images_count: adImages.length,
       }),
 
+      lifecycle: computeLifecycleMeta(lifecycleMap[key]),
+
       isFavorite: isFav,
     };
   });
@@ -506,12 +529,12 @@ const validateCreateAd = require("../utils/ads/validators/validateCreateAd");
 const getModel = require("../utils/ads/services/getModel");
 const validateUpdateAd = require("../utils/ads/validators/validateUpdateAd");
 
-const getAdsOrderBy = (query) => {
+const getAdsOrderBy = (query, options = {}) => {
   const sort = query.sort || query.sort_by;
   const order = query.order === "asc" ? "asc" : "desc";
-  const hasExplicitSort = Boolean(sort);
+  const { prioritizeFeatured = !sort } = options;
 
-  const orderBy = hasExplicitSort ? [] : [{ featured_priority: "desc" }];
+  const orderBy = prioritizeFeatured ? [{ featured_priority: "desc" }] : [];
 
   if (sort === "top_views" || sort === "views" || sort === "views_desc") {
     orderBy.push({ views_count: "desc" }, { created_at: "desc" });
@@ -534,12 +557,13 @@ const getAdsOrderBy = (query) => {
   return orderBy;
 };
 
-const compareAds = (query) => {
+const compareAds = (query, options = {}) => {
   const sort = query.sort || query.sort_by;
   const order = query.order === "asc" ? "asc" : "desc";
+  const { prioritizeFeatured = !sort } = options;
 
   return (a, b) => {
-    if (!sort) {
+    if (prioritizeFeatured) {
       const priorityDiff =
         Number(b.featured_priority || 0) - Number(a.featured_priority || 0);
       if (priorityDiff !== 0) return priorityDiff;
@@ -976,6 +1000,8 @@ const invalidDateError = () => {
 
 exports.createAd = async (req, res) => {
   try {
+    kickLifecycleMaintenance();
+
     const data = { ...req.body };
     const anonymousPayload = data.anonymous;
     delete data.anonymous;
@@ -1158,6 +1184,8 @@ exports.createAd = async (req, res) => {
 };
 exports.updateAd = async (req, res) => {
   try {
+    kickLifecycleMaintenance();
+
     const adId = parsePositiveInt(req.params.adId);
     const table_id = parsePositiveInt(req.params.table_id);
 
@@ -1292,6 +1320,8 @@ exports.updateAd = async (req, res) => {
 };
 exports.deleteAd = async (req, res) => {
   try {
+    kickLifecycleMaintenance();
+
     const adId = parsePositiveInt(req.params.adId);
     const table_id = parsePositiveInt(req.params.table_id);
 
@@ -1382,6 +1412,8 @@ exports.deleteAd = async (req, res) => {
 };
 exports.changeAdStatus = async (req, res) => {
   try {
+    kickLifecycleMaintenance();
+
     const table_id = parsePositiveInt(req.params.table_id);
     const adId = parsePositiveInt(req.params.adId);
 
@@ -1464,11 +1496,15 @@ exports.changeAdStatus = async (req, res) => {
     // UPDATE
     // =========================
     const statusChangedAt = new Date();
+    const shouldResetLifecycleOnActivation =
+      status === "ACTIVE" && Boolean(ad.was_previously_approved);
+
     const updatedAd = await prismaModel.update({
       where: { id: adId },
       data: {
         status,
         status_changed_at: statusChangedAt,
+        ...(status === "ACTIVE" && { was_previously_approved: false }),
         ...(status === "ACTIVE" &&
           isAdmin &&
           !ad.admin_id && {
@@ -1480,6 +1516,11 @@ exports.changeAdStatus = async (req, res) => {
         }),
       },
     });
+
+    if (status === "ACTIVE") {
+      // client ads stay active for 30 days from (re)activation
+      await ensureLifecycleForActivation(table_id, updatedAd, statusChangedAt);
+    }
 
     if (status === "ACTIVE" && ad.anonymous_id && isAdmin) {
       await prisma.Anonymous.update({
@@ -1509,7 +1550,10 @@ exports.changeAdStatus = async (req, res) => {
     return res.json({
       success: true,
       message: `Ad status updated to ${status}`,
-      data: updatedAd,
+      data: {
+        ...updatedAd,
+        lifecycle_reset_to_30_days: shouldResetLifecycleOnActivation,
+      },
     });
   } catch (err) {
     console.error("changeAdStatus:", err);
@@ -1519,8 +1563,182 @@ exports.changeAdStatus = async (req, res) => {
     });
   }
 };
+const escapeHtml = (value) =>
+  String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+
+const safeTokenEqual = (a, b) => {
+  const left = Buffer.from(String(a || ""));
+  const right = Buffer.from(String(b || ""));
+  return left.length > 0 && left.length === right.length && crypto.timingSafeEqual(left, right);
+};
+
+// Lifecycle helpers throw plain errors with user facing messages; anything
+// with a code (Prisma, network) is internal.
+const lifecycleErrorMessage = (err) =>
+  err && !err.code && err.message ? err.message : "Server error";
+
+const renewalPage = (title, body) => `<!DOCTYPE html>
+<html>
+  <head><meta charset="UTF-8"><title>${escapeHtml(title)}</title></head>
+  <body style="font-family: Arial, sans-serif; padding: 32px; text-align: center;">
+    <h1>${escapeHtml(title)}</h1>
+    <p>${escapeHtml(body)}</p>
+  </body>
+</html>`;
+
+exports.requestAdRenewal = async (req, res) => {
+  const isPage = req.method === "GET";
+  const fail = (status, message) =>
+    isPage
+      ? res.status(status).send(renewalPage("Could not send renewal request", message))
+      : res.status(status).json({ success: false, message });
+
+  try {
+    kickLifecycleMaintenance();
+
+    const table_id = parsePositiveInt(req.params.table_id);
+    const adId = parsePositiveInt(req.params.adId);
+    const prismaModel = table_id ? getModel(table_id) : null;
+
+    if (!prismaModel) return fail(400, "Invalid table_id");
+
+    const ad = adId
+      ? await prismaModel.findUnique({
+          where: { id: adId },
+        })
+      : null;
+
+    if (!ad) return fail(404, "Ad not found");
+
+    let requesterType = null;
+    let requesterId = null;
+
+    if (req.user) {
+      if (!isAdOwner(ad, req.user.id)) return fail(403, "Access denied");
+
+      requesterType = ad.subuser_id === req.user.id ? "SUBUSER" : "USER";
+      requesterId = req.user.id;
+    } else {
+      const token = String(req.query.token || req.body?.token || "").trim();
+
+      if (!token) return fail(401, "Renewal token is required");
+
+      const lifecycle = await getLifecycleRecord(table_id, adId);
+
+      if (!lifecycle || !safeTokenEqual(lifecycle.renewal_request_token, token)) {
+        return fail(403, "Invalid renewal token");
+      }
+
+      requesterType = "ANONYMOUS";
+      requesterId = ad.anonymous_id || null;
+    }
+
+    await requestRenewal({
+      tableId: table_id,
+      ad,
+      requesterType,
+      requesterId,
+    });
+
+    await invalidateAdCaches();
+
+    if (isPage) {
+      return res.send(
+        renewalPage(
+          "Renewal request sent",
+          "Your request has been sent to the Dawaarly admin team.",
+        ),
+      );
+    }
+
+    return res.json({
+      success: true,
+      message: "Renewal request sent successfully",
+    });
+  } catch (err) {
+    if (err?.code) console.error("requestAdRenewal:", err);
+    return fail(err?.code ? 500 : 400, lifecycleErrorMessage(err));
+  }
+};
+
+exports.renewAdActiveTime = async (req, res) => {
+  try {
+    kickLifecycleMaintenance();
+
+    const table_id = parsePositiveInt(req.params.table_id);
+    const adId = parsePositiveInt(req.params.adId);
+    const prismaModel = table_id ? getModel(table_id) : null;
+
+    if (!prismaModel) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid table_id",
+      });
+    }
+
+    const isAdmin =
+      hasAdminPermission(req.user, "CHANGE_ADS_STATUS") ||
+      hasAdminPermission(req.user, "CREATE_AD");
+
+    if (!isAdmin) {
+      return res.status(403).json({
+        success: false,
+        message: "Access denied",
+      });
+    }
+
+    const ad = adId
+      ? await prismaModel.findUnique({
+          where: { id: adId },
+        })
+      : null;
+
+    if (!ad) {
+      return res.status(404).json({
+        success: false,
+        message: "Ad not found",
+      });
+    }
+
+    const lifecycle = await renewAdLifecycle(table_id, ad);
+
+    if (ad.status === "EXPIRED") {
+      await prismaModel.update({
+        where: { id: adId },
+        data: {
+          status: "ACTIVE",
+          status_changed_at: new Date(),
+        },
+      });
+    }
+
+    await invalidateAdCaches();
+
+    return res.json({
+      success: true,
+      message: "Ad active time renewed successfully",
+      data: {
+        expires_at: lifecycle.expires_at,
+      },
+    });
+  } catch (err) {
+    if (err?.code) console.error("renewAdActiveTime:", err);
+    return res.status(err?.code ? 500 : 400).json({
+      success: false,
+      message: lifecycleErrorMessage(err),
+    });
+  }
+};
+
 exports.assignAdmin = async (req, res) => {
   try {
+    kickLifecycleMaintenance();
+
     const table_id = parsePositiveInt(req.params.table_id);
     const adId = parsePositiveInt(req.params.adId);
 
@@ -1644,6 +1862,8 @@ const loadFullRows = async (pageRows, include) => {
 
 exports.getAllAds = async (req, res) => {
   try {
+    kickLifecycleMaintenance();
+
     const userId = req.user?.id || null;
 
     const { page, limit, skip } = pagination(req.query);
@@ -1668,13 +1888,14 @@ exports.getAllAds = async (req, res) => {
       skipPriceRange: true,
       skipAreaRange: true,
     });
-    const orderBy = getAdsOrderBy(req.query);
+    const prioritizeFeatured = !isDashboardRequest;
+    const orderBy = getAdsOrderBy(req.query, { prioritizeFeatured });
     const enrichMode = getListEnrichMode(req.query);
     const listIncludeRelations = getListIncludeRelations(req.query);
 
     const hash = cacheHash({ query: req.query, where, orderBy });
 
-    const cacheKey = `ads:list:v5:${userId || "guest"}:${page}:${limit}:${hash}`;
+    const cacheKey = `ads:list:v6:${userId || "guest"}:${page}:${limit}:${hash}`;
 
     const cached = await getCache(cacheKey);
     if (cached) return res.json(cached);
@@ -1727,7 +1948,7 @@ exports.getAllAds = async (req, res) => {
     );
     const total = matchingAds.length;
     const pageRows = matchingAds
-      .sort(compareAds(req.query))
+      .sort(compareAds(req.query, { prioritizeFeatured }))
       .slice(skip, skip + limit);
 
     // Phase 2: full rows + relations for this page only.
@@ -1758,6 +1979,8 @@ exports.getAllAds = async (req, res) => {
 };
 exports.getAd = async (req, res) => {
   try {
+    kickLifecycleMaintenance();
+
     const table_id = parsePositiveInt(req.params.table_id);
     const adId = parsePositiveInt(req.params.adId);
     const prismaModel = table_id ? getModel(table_id) : null;
@@ -1820,6 +2043,8 @@ exports.getAd = async (req, res) => {
 };
 exports.getUserAds = async (req, res) => {
   try {
+    kickLifecycleMaintenance();
+
     const userId = parsePositiveInt(req.params.userId);
     const { page, limit, skip } = pagination(req.query);
     const viewerId = req.user?.id || null;
@@ -1867,7 +2092,7 @@ exports.getUserAds = async (req, res) => {
       canViewAllStatuses,
     });
 
-    const cacheKey = `userAds:${userId}:${viewerId || "guest"}:v2:${page}:${limit}:${hash}`;
+    const cacheKey = `userAds:${userId}:${viewerId || "guest"}:v3:${page}:${limit}:${hash}`;
 
     const cached = await getCache(cacheKey);
 
@@ -2001,6 +2226,8 @@ const loadFavoriteAds = async (favorites, activeOnly) => {
 
 exports.getSectionsAds = async (req, res) => {
   try {
+    kickLifecycleMaintenance();
+
     const { type, value } = req.query;
     const typeKey = String(type || "").trim();
     const normalizedType = typeKey.toLowerCase();
@@ -2048,7 +2275,7 @@ exports.getSectionsAds = async (req, res) => {
       });
     }
 
-    const cacheKey = `sections:v2:${userId || "guest"}:${cacheHash(req.query)}:${page}:${limit}`;
+    const cacheKey = `sections:v3:${userId || "guest"}:${cacheHash(req.query)}:${page}:${limit}`;
 
     const cached = await getCache(cacheKey);
     if (cached) return res.json(cached);
@@ -2323,8 +2550,8 @@ exports.toggleFavorite = async (req, res) => {
     // CACHE (only this user's cached pages carry the isFavorite flag)
     // =========================
     await deleteCachePatterns([
-      `ads:list:v5:${userId}:*`,
-      `sections:v2:${userId}:*`,
+      `ads:list:v6:${userId}:*`,
+      `sections:v3:${userId}:*`,
       `userAds:*:${userId}:*`,
       `favorites:${userId}:*`,
     ]);

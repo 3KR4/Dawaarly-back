@@ -11,6 +11,8 @@ const {
   getUserAds,
   getSectionsAds,
   assignAdmin,
+  requestAdRenewal,
+  renewAdActiveTime,
 } = require("../controllers/adController");
 const {
   authorizeOwnerOrSuperAdmin,
@@ -18,7 +20,7 @@ const {
 } = require("../middlewares/authorizeOwnerOrSuperAdmin.js");
 const { authorize } = require("../middlewares/authorize.js");
 const { optionalAuth } = require("../middlewares/optionalAuthMiddleware");
-const { createAdLimiter } = require("../middlewares/rateLimiters");
+const { createAdLimiter, renewalLimiter } = require("../middlewares/rateLimiters");
 
 // Ads CRUD
 router.post(
@@ -35,6 +37,14 @@ router.patch(
 );
 router.delete("/delete/:table_id/:adId", authenticate, deleteAd);
 router.patch("/update/:table_id/:adId/status", authenticate, changeAdStatus);
+router.get("/renewal-request/:table_id/:adId", renewalLimiter, requestAdRenewal);
+router.post(
+  "/renewal-request/:table_id/:adId",
+  optionalAuth,
+  renewalLimiter,
+  requestAdRenewal,
+);
+router.patch("/renew/:table_id/:adId", authenticate, renewAdActiveTime);
 router.patch("/assign-admin/:table_id/:adId", authenticate, assignAdmin);
 
 router.get("/all", optionalAuth, getAllAds);

@@ -2,8 +2,16 @@ require("dotenv").config();
 const express = require("express");
 const cors = require("cors");
 const cookieParser = require("cookie-parser");
-const compression = require("compression");
+// Optional: if a deploy skipped `npm install`, run without gzip instead of
+// crashing on boot.
+let compression = null;
+try {
+  compression = require("compression");
+} catch {
+  console.warn("compression is not installed: responses are not gzipped");
+}
 // require("./jobs/bookingCleanup");
+const { startAdLifecycleMaintenance } = require("./jobs/adLifecycleMaintenance");
 const securityMiddleware = require("./middlewares/security");
 const { globalLimiter } = require("./middlewares/rateLimiters");
 const { notFound, errorHandler } = require("./middlewares/errorHandler");
@@ -56,7 +64,7 @@ app.use(
     maxAge: 600,
   }),
 );
-app.use(compression({ threshold: 1024 }));
+if (compression) app.use(compression({ threshold: 1024 }));
 app.use(globalLimiter);
 app.use(express.json({ limit: "2mb" }));
 app.use(cookieParser());
@@ -90,6 +98,7 @@ const PORT = process.env.PORT || 5000;
 
 const server = app.listen(PORT, () => {
   console.log(`Server running on port ${PORT}`);
+  startAdLifecycleMaintenance();
 });
 
 // Slow-client protection (slowloris) without cutting off real uploads.
